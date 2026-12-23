@@ -227,6 +227,7 @@ module Awsm::Runtime
   # entry = Awsm::Runtime::TryCatchEntry.new(kind: 0_u8, tag_idx: 0_u32, target_pc: 12)
   # entry.target_pc # => 12
   # ```
+  # :nodoc:
   struct TryCatchEntry
     getter kind : UInt8 # 0=catch, 1=catch_ref, 2=catch_all, 3=catch_all_ref
     getter tag_idx : UInt32

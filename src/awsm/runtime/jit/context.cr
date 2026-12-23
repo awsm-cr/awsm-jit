@@ -29,10 +29,12 @@ module Awsm::Runtime::JIT
     RuntimeHelperTrap = 7
   end
 
-  # Helper `op_idx` high-bit tags for JIT -> `RuntimeHelper` trampoline dispatch.
+  # :nodoc:
   HELPER_TAG_HOST_CALL = 0x8000_0000_u32 # low 31 bits = module func_idx
-  HELPER_TAG_TRY_PUSH  = 0x4000_0000_u32 # low 30 bits = try_table_idx
-  HELPER_TAG_TRY_POP   = 0x4000_FFFF_u32
+  # :nodoc:
+  HELPER_TAG_TRY_PUSH = 0x4000_0000_u32 # low 30 bits = try_table_idx
+  # :nodoc:
+  HELPER_TAG_TRY_POP = 0x4000_FFFF_u32
 
   # Architecture-independent C-ABI context struct passed as the 1st argument
   # (`X0` on AArch64, `RDI` on System V AMD64 x86_64) to JIT-compiled functions.
@@ -118,6 +120,7 @@ module Awsm::Runtime::JIT
   # Cooperative Fiber preemption trampoline invoked by JIT code (AArch64 or x86_64)
   # when `fuel <= 0`. Yields the current Crystal Fiber so CPU-bound Wasm loops
   # never starve sibling Fibers.
+  # :nodoc:
   COOPERATIVE_YIELD_FN = ->(ctx : Pointer(JitContext)) : Nil {
     Fiber.yield
     ctx.value.fuel = 10_000_i64
