@@ -16,6 +16,7 @@ module Awsm::Runtime
   # op = Awsm::Runtime::FlatOp.new(Awsm::Runtime::FlatOpKind::I32Add)
   # op.op.i32_add? # => true
   # ```
+  # :nodoc:
   enum FlatOpKind : UInt8
     Nop
     Unreachable
@@ -203,6 +204,7 @@ module Awsm::Runtime
   # const_op = Awsm::Runtime::FlatOp.new(Awsm::Runtime::FlatOpKind::Const64, 0_u32, 42_i64)
   # add_op = Awsm::Runtime::FlatOp.new(Awsm::Runtime::FlatOpKind::I32Add)
   # ```
+  # :nodoc:
   struct FlatOp
     property op : FlatOpKind
     property a : UInt32

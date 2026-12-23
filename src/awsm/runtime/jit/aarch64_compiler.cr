@@ -30,6 +30,7 @@ module Awsm::Runtime::JIT
   #   )
   # end
   # ```
+  # :nodoc:
   module AArch64Compiler
     alias Asm = AArch64Assembler
     alias Cond = AArch64Assembler::Cond

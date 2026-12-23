@@ -31,6 +31,7 @@ module Awsm::Runtime::JIT
   #   )
   # end
   # ```
+  # :nodoc:
   module X86_64Compiler
     alias Asm = X86_64Assembler
     alias Cond = X86_64Assembler::Cond

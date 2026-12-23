@@ -88,6 +88,7 @@ module Awsm::Runtime::JIT
   # ```
   # optimized = Awsm::Runtime::JIT::Optimizer.optimize(compiled_fn)
   # ```
+  # :nodoc:
   module Optimizer
     # Runs peephole optimization, constant folding, and super-instruction fusion on `compiled`.
     #
