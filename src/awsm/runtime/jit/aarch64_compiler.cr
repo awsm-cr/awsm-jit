@@ -44,17 +44,41 @@ module Awsm::Runtime::JIT
     ]
 
     # Context field byte offsets (matches JitContext in context.cr)
-    OFF_MEM_BASE    =  0
-    OFF_MEM_SIZE    =  8
-    OFF_STACK_PTR   = 16
-    OFF_LOCALS_PTR  = 24
-    OFF_YIELD_FN    = 32
-    OFF_FUEL        = 40
-    OFF_TRAP_CODE   = 48
-    OFF_CALL_DEPTH  = 52
-    OFF_MAX_DEPTH   = 56
-    OFF_FUNC_TABLE  = 64
-    OFF_GLOBALS_PTR = 80
+    OFF_MEM_BASE    =   0
+    OFF_MEM_SIZE    =   8
+    OFF_STACK_PTR   =  16
+    OFF_LOCALS_PTR  =  24
+    OFF_YIELD_FN    =  32
+    OFF_FUEL        =  40
+    OFF_TRAP_CODE   =  48
+    OFF_CALL_DEPTH  =  52
+    OFF_MAX_DEPTH   =  56
+    OFF_FUNC_TABLE  =  64
+    OFF_GLOBALS_PTR =  80
+    OFF_GAS_USED    =  96
+    OFF_GAS_LIMIT   = 104
+    OFF_HELPER_FN   = 112
+
+    @[AlwaysInline]
+    private def self.op_gas_weight(op : FlatOpKind, is_trailing_return : Bool) : UInt32
+      return 0_u32 if is_trailing_return
+      case op
+      when .local_inc_i32?, .local_add_local_i32?, .branch_local_ge_u?,
+           .branch_local_ge_u_imm?, .branch_local_lt_s_imm_zero?
+        4_u32
+      when .local_get_local_get_i32_store?, .local_get_const_i32_store8?,
+           .local_get_sub_const_i32?, .local_get_add_const_i32?,
+           .local_get_local_get_i32_add?, .local_get_local_get_i32_mul?,
+           .local_get_local_get_f64_add?, .local_get_local_get_f64_sub?,
+           .local_get_local_get_f64_mul?
+        3_u32
+      when .local_get_i32_load?, .local_get_i32_load8_u?,
+           .add_local_i32?, .shl_const_i32?, .f64_add_local?
+        2_u32
+      else
+        1_u32
+      end
+    end
 
     FUEL_REFILL = 10_000_u32
 
@@ -177,6 +201,7 @@ module Awsm::Runtime::JIT
       self_func_idx : UInt32? = nil,
       tier : Tier = Tier::Baseline,
       module_func_sigs : Array({Int32, Int32})? = nil,
+      gas_metering : Bool = false,
     ) : CompiledJitFunction?
       return nil unless supported?
       return nil if compiled.local_count > 256 # Keep scaled offsets within imm12
@@ -301,9 +326,53 @@ module Awsm::Runtime::JIT
         tos.flush if jump_targets[bc_pc]
         pc_to_native[bc_pc] = a.pos
 
+        # Optional native JIT gas metering (zero instructions emitted when disabled!)
+        if gas_metering
+          weight = op_gas_weight(instr.op, bc_pc == ops.size - 1 && instr.op.return?)
+          if weight > 0
+            a.ldr(Asm::X0, REG_CTX, OFF_GAS_USED)
+            a.add_imm(Asm::X0, Asm::X0, weight)
+            a.str(Asm::X0, REG_CTX, OFF_GAS_USED)
+            a.ldr(Asm::X1, REG_CTX, OFF_GAS_LIMIT)
+            a.cmp(Asm::X0, Asm::X1)
+            trap_patches << {a.pos, TrapCode::GasExhausted, Cond::HI, 0_u32}
+            a.b_cond(Cond::HI, 0)
+          end
+        end
+
         case instr.op
-        when .nop?
+        when .nop?, .reinterpret_nop?
           # Emit nothing!
+        when .runtime_helper?
+          tos.flush
+          effective.local_count.times do |li|
+            if r = gpr_map[li]
+              a.str(r, REG_LOCALS, li * 8) if r != Asm::X27 && r != Asm::X28
+            end
+          end
+          a.str(REG_VSP, REG_CTX, OFF_STACK_PTR)
+          a.str(REG_LOCALS, REG_CTX, OFF_LOCALS_PTR)
+          a.str(REG_FUEL, REG_CTX, OFF_FUEL)
+          a.str_w(REG_DEPTH, REG_CTX, OFF_CALL_DEPTH)
+          a.mov(Asm::X0, REG_CTX)
+          a.mov_imm32(Asm::X1, instr.a)
+          a.ldr(Asm::X2, REG_CTX, OFF_HELPER_FN)
+          a.blr(Asm::X2)
+          a.ldr(REG_VSP, REG_CTX, OFF_STACK_PTR)
+          a.ldr(REG_MEM_BASE, REG_CTX, OFF_MEM_BASE)
+          a.ldr(REG_MEM_SIZE, REG_CTX, OFF_MEM_SIZE)
+          a.ldr(REG_FUEL, REG_CTX, OFF_FUEL)
+          effective.local_count.times do |li|
+            if r = gpr_map[li]
+              a.ldr(r, REG_LOCALS, li * 8) if r != Asm::X27 && r != Asm::X28
+            end
+          end
+          a.ldr_w(Asm::X0, REG_CTX, OFF_TRAP_CODE)
+          skip_trap = a.pos
+          a.cbz_w(Asm::X0, 0)
+          return_patches << a.pos
+          a.b(0)
+          a.patch_cbz_w(skip_trap, Asm::X0, a.pos)
         when .unreachable?
           tos.flush
           trap_patches << {a.pos, TrapCode::Unreachable, nil, 0_u32}
@@ -1351,7 +1420,7 @@ module Awsm::Runtime::JIT
       # --- Trap Stubs (write trap_code to JitContext and return cleanly!) ---
       trap_targets = {} of TrapCode => Int32
       {TrapCode::Unreachable, TrapCode::DivisionByZero, TrapCode::IntegerOverflow,
-       TrapCode::OutOfBoundsMemory, TrapCode::CallStackOverflow}.each do |code|
+       TrapCode::OutOfBoundsMemory, TrapCode::CallStackOverflow, TrapCode::GasExhausted}.each do |code|
         trap_targets[code] = a.pos
         a.movz(Asm::X0, code.value.to_u32, 0_u32)
         a.str_w(Asm::X0, REG_CTX, OFF_TRAP_CODE)

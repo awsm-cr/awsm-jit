@@ -15,7 +15,8 @@ module Awsm::Runtime
     ReturnCall # tail call: func_idx = a
     Drop
     Select
-    MemorySize # push memory 0 size in 64KiB pages
+    MemorySize    # push memory 0 size in 64KiB pages
+    RuntimeHelper # a = index into CompiledFunction#helper_ops (trampoline to runtime helper)
 
     # Locals & Globals
     LocalGet  # push locals[a]
@@ -143,6 +144,7 @@ module Awsm::Runtime
     F32ConvertI32U
     F32DemoteF64
     F64PromoteF32
+    ReinterpretNop # bit-preserving reinterpret (i32<->f32, i64<->f64): zero-cost no-op on unboxed stack!
 
     # Conversions
     I32WrapI64
@@ -195,11 +197,13 @@ module Awsm::Runtime
     getter result_types : Array(Types::ValueType)
     getter local_types : Array(Types::ValueType)
     getter br_tables : Array(Array(Int32))
+    getter helper_ops : Array(AST::Instruction)
 
     def initialize(@ops : Slice(FlatOp), @param_count : Int32, @local_count : Int32,
                    @result_count : Int32, @result_types : Array(Types::ValueType),
                    @local_types : Array(Types::ValueType) = [] of Types::ValueType,
-                   @br_tables : Array(Array(Int32)) = [] of Array(Int32))
+                   @br_tables : Array(Array(Int32)) = [] of Array(Int32),
+                   @helper_ops : Array(AST::Instruction) = [] of AST::Instruction)
     end
   end
 
@@ -230,9 +234,10 @@ module Awsm::Runtime
 
       ops = [] of FlatOp
       br_tables = [] of Array(Int32)
+      helper_ops = [] of AST::Instruction
       labels = [LabelInfo.new(is_loop: false)] # Function-level label
 
-      return nil unless emit_block(code.body, ops, labels, br_tables)
+      return nil unless emit_block(code.body, ops, labels, br_tables, helper_ops)
 
       # Patch function-level exit jumps
       end_pc = ops.size
@@ -246,7 +251,8 @@ module Awsm::Runtime
         result_count: type.results.types.size,
         result_types: type.results.types,
         local_types: locals,
-        br_tables: br_tables
+        br_tables: br_tables,
+        helper_ops: helper_ops
       )
     end
 
@@ -260,14 +266,14 @@ module Awsm::Runtime
       end
     end
 
-    private def self.emit_block(body : Array(AST::Instruction), ops : Array(FlatOp), labels : Array(LabelInfo), br_tables : Array(Array(Int32))) : Bool
+    private def self.emit_block(body : Array(AST::Instruction), ops : Array(FlatOp), labels : Array(LabelInfo), br_tables : Array(Array(Int32)), helper_ops : Array(AST::Instruction)) : Bool
       body.each do |instr|
-        return false unless emit_instr(instr, ops, labels, br_tables)
+        return false unless emit_instr(instr, ops, labels, br_tables, helper_ops)
       end
       true
     end
 
-    private def self.emit_instr(instr : AST::Instruction, ops : Array(FlatOp), labels : Array(LabelInfo), br_tables : Array(Array(Int32))) : Bool
+    private def self.emit_instr(instr : AST::Instruction, ops : Array(FlatOp), labels : Array(LabelInfo), br_tables : Array(Array(Int32)), helper_ops : Array(AST::Instruction)) : Bool
       case instr
       when AST::I32ConstInstruction
         ops << FlatOp.new(FlatOpKind::Const64, 0_u32, instr.value.unsafe_as(UInt32).to_u64.unsafe_as(Int64))
@@ -292,12 +298,12 @@ module Awsm::Runtime
         if instr.opcode.loop?
           loop_start = ops.size
           labels << LabelInfo.new(is_loop: true, target_pc: loop_start)
-          return false unless emit_block(instr.body, ops, labels, br_tables)
+          return false unless emit_block(instr.body, ops, labels, br_tables, helper_ops)
           labels.pop
         else # block
           lbl = LabelInfo.new(is_loop: false)
           labels << lbl
-          return false unless emit_block(instr.body, ops, labels, br_tables)
+          return false unless emit_block(instr.body, ops, labels, br_tables, helper_ops)
           labels.pop
           patch_label(lbl, ops.size, ops, br_tables)
         end
@@ -307,13 +313,13 @@ module Awsm::Runtime
         labels << lbl
         jmp_else_idx = ops.size
         ops << FlatOp.new(FlatOpKind::JumpIfZero, 0_u32)
-        return false unless emit_block(instr.then_body, ops, labels, br_tables)
+        return false unless emit_block(instr.then_body, ops, labels, br_tables, helper_ops)
         if else_body = instr.else_body
           jmp_end_idx = ops.size
           ops << FlatOp.new(FlatOpKind::Jump, 0_u32)
           else_pc = ops.size
           ops[jmp_else_idx] = FlatOp.new(FlatOpKind::JumpIfZero, else_pc.to_u32)
-          return false unless emit_block(else_body, ops, labels, br_tables)
+          return false unless emit_block(else_body, ops, labels, br_tables, helper_ops)
           end_pc = ops.size
           ops[jmp_end_idx] = FlatOp.new(FlatOpKind::Jump, end_pc.to_u32)
         else
@@ -358,8 +364,14 @@ module Awsm::Runtime
         br_tables << entries
         ops << FlatOp.new(FlatOpKind::BrTable, tbl_idx.to_u32)
       when AST::MemorySizeGrowInstruction
-        return false unless instr.opcode.memory_size? && instr.mem_idx == 0_u32
-        ops << FlatOp.new(FlatOpKind::MemorySize)
+        if instr.opcode.memory_size? && instr.mem_idx == 0_u32
+          ops << FlatOp.new(FlatOpKind::MemorySize)
+        else
+          # Lower memory.grow (and multi-memory size/grow) via JIT RuntimeHelper trampoline!
+          hidx = helper_ops.size
+          helper_ops << instr
+          ops << FlatOp.new(FlatOpKind::RuntimeHelper, hidx.to_u32)
+        end
       when AST::CallInstruction
         ops << FlatOp.new(FlatOpKind::Call, instr.func_idx)
       when AST::ReturnCallInstruction
@@ -487,19 +499,39 @@ module Awsm::Runtime
                when .f32_convert_i32_u? then FlatOpKind::F32ConvertI32U
                when .f32_demote_f64?    then FlatOpKind::F32DemoteF64
                when .f64_promote_f32?   then FlatOpKind::F64PromoteF32
-               when .i32_wrap_i64?      then FlatOpKind::I32WrapI64
-               when .i64_extend_i32_s?  then FlatOpKind::I64ExtendI32S
-               when .i64_extend_i32_u?  then FlatOpKind::I64ExtendI32U
-               when .i32_extend8_s?     then FlatOpKind::I32Extend8S
-               when .i32_extend16_s?    then FlatOpKind::I32Extend16S
-               when .i64_extend8_s?     then FlatOpKind::I64Extend8S
-               when .i64_extend16_s?    then FlatOpKind::I64Extend16S
-               when .i64_extend32_s?    then FlatOpKind::I64Extend32S
-               else                          return false
+               when .i32_reinterpret_f32?, .f32_reinterpret_i32?,
+                    .i64_reinterpret_f64?, .f64_reinterpret_i64?
+                 FlatOpKind::ReinterpretNop
+               when .i32_wrap_i64?     then FlatOpKind::I32WrapI64
+               when .i64_extend_i32_s? then FlatOpKind::I64ExtendI32S
+               when .i64_extend_i32_u? then FlatOpKind::I64ExtendI32U
+               when .i32_extend8_s?    then FlatOpKind::I32Extend8S
+               when .i32_extend16_s?   then FlatOpKind::I32Extend16S
+               when .i64_extend8_s?    then FlatOpKind::I64Extend8S
+               when .i64_extend16_s?   then FlatOpKind::I64Extend16S
+               when .i64_extend32_s?   then FlatOpKind::I64Extend32S
+               else
+                 # Lower remaining scalar/FP unary & trunc ops via JIT RuntimeHelper trampoline!
+                 hidx = helper_ops.size
+                 helper_ops << instr
+                 ops << FlatOp.new(FlatOpKind::RuntimeHelper, hidx.to_u32)
+                 return true
                end
         ops << FlatOp.new(kind)
       else
-        return false
+        # Lower store/host/bulk-memory/table/call_indirect instructions via JIT RuntimeHelper trampoline!
+        case instr
+        when AST::MemoryCopyInstruction, AST::MemoryFillInstruction, AST::MemoryInitInstruction,
+             AST::DataDropInstruction, AST::CallIndirectInstruction,
+             AST::TableInstruction, AST::TableInitInstruction, AST::TableCopyInstruction,
+             AST::TableGrowInstruction, AST::TableSizeInstruction, AST::TableFillInstruction,
+             AST::ElemDropInstruction
+          hidx = helper_ops.size
+          helper_ops << instr
+          ops << FlatOp.new(FlatOpKind::RuntimeHelper, hidx.to_u32)
+        else
+          return false
+        end
       end
       true
     end

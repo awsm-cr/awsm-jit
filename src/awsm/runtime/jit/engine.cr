@@ -70,11 +70,12 @@ module Awsm::Runtime::JIT
       self_func_idx : UInt32? = nil,
       tier : Tier = Tier::Baseline,
       module_func_sigs : Array({Int32, Int32})? = nil,
+      gas_metering : Bool = false,
     ) : CompiledJitFunction?
       {% if flag?(:aarch64) %}
-        AArch64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs)
+        AArch64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs, gas_metering)
       {% elsif flag?(:x86_64) %}
-        X86_64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs)
+        X86_64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs, gas_metering)
       {% else %}
         nil
       {% end %}
@@ -82,7 +83,7 @@ module Awsm::Runtime::JIT
 
     # Architecture-independent native JIT execution entry point.
     # Invokes the compiled function (`X0 = JitContext*` on AArch64, `RDI = JitContext*` on x86_64)
-    # directly on the current Crystal Fiber stack with full sandbox & trap safety.
+    # directly on the current Crystal Fiber stack with full sandbox, gas, & trap safety.
     def self.run(
       jit_fn : CompiledJitFunction,
       args : Array(Value),
@@ -94,6 +95,10 @@ module Awsm::Runtime::JIT
       func_table_size : UInt32 = 0_u32,
       globals_ptr : Pointer(UInt64) = Pointer(UInt64).null,
       globals_count : UInt32 = 0_u32,
+      gas_limit : UInt64 = UInt64::MAX,
+      gas_used_out : Pointer(UInt64) = Pointer(UInt64).null,
+      helper_fn : Pointer(Void) = Pointer(Void).null,
+      helper_data : Pointer(Void) = Pointer(Void).null,
     ) : Array(Value)
       scratch, pooled = acquire_scratch
       stack = scratch.stack
@@ -111,6 +116,7 @@ module Awsm::Runtime::JIT
         end
         (jit_fn.param_count...jit_fn.local_count).each { |i| locals[i] = 0_u64 }
 
+        initial_gas = gas_used_out.null? ? 0_u64 : gas_used_out.value
         ctx = JitContext.new(
           mem_base: mem_base,
           mem_size: mem_size,
@@ -124,11 +130,16 @@ module Awsm::Runtime::JIT
           func_table: func_table,
           func_table_size: func_table_size,
           globals_ptr: globals_ptr,
-          globals_count: globals_count
+          globals_count: globals_count,
+          gas_used: initial_gas,
+          gas_limit: gas_limit,
+          helper_fn: helper_fn,
+          helper_data: helper_data
         )
 
         # Invoke native machine code (AArch64 or x86_64) on the current Crystal Fiber stack!
         jit_fn.entry.call(pointerof(ctx))
+        gas_used_out.value = ctx.gas_used unless gas_used_out.null?
 
         # Map trap codes cleanly back into typed Awsm::Error exceptions (no signals/longjmp!)
         if ctx.trap_code != 0
@@ -143,6 +154,10 @@ module Awsm::Runtime::JIT
             raise Error::MemoryAccessOutOfBounds.new(0_u32, 4_u32, mem_size.to_u32)
           when .call_stack_overflow?
             raise Error::CallStackLimitExceeded.new(max_call_depth.to_u32)
+          when .gas_exhausted?
+            raise Error::GasExhausted.new(ctx.gas_limit)
+          when .runtime_helper_trap?
+            raise Error::RuntimeError.new("JIT runtime helper trap")
           end
         end
 

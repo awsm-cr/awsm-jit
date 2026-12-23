@@ -329,7 +329,8 @@ module Awsm::Runtime::JIT
         result_count: compiled.result_count,
         result_types: compiled.result_types,
         local_types: compiled.local_types,
-        br_tables: new_br_tables
+        br_tables: new_br_tables,
+        helper_ops: compiled.helper_ops
       )
     end
   end

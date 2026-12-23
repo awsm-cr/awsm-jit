@@ -283,6 +283,66 @@ describe "Multi-Tier Sandboxed Fiber-Cooperative JIT (AArch64 & x86_64)" do
           inst.call("i64_ops", [Awsm::Runtime::Value.i64(Int64::MIN), Awsm::Runtime::Value.i64(-1_i64)])
         end
       end
+
+      it "enforces native JIT gas metering only when enabled and executes RuntimeHelper ops (memory.grow/fill/copy, sqrt, popcnt, reinterpret) inside JIT" do
+        wat = <<-WAT
+        (module
+          (memory 1 4)
+          (func (export "spin") (param $n i32) (result i32)
+            (local $i i32)
+            (block $done
+              (loop $loop
+                (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $loop)
+              )
+            )
+            (local.get $i)
+          )
+          (func (export "grow_fill_copy") (result i32)
+            (local $old i32)
+            (local.set $old (memory.grow (i32.const 1)))
+            i32.const 65536
+            i32.const 42
+            i32.const 16
+            memory.fill
+            i32.const 65600
+            i32.const 65536
+            i32.const 16
+            memory.copy
+            (i32.add (local.get $old) (i32.load8_u (i32.const 65608)))
+          )
+          (func (export "fp_helper_ops") (param $x f64) (result i32)
+            (i32.add
+              (i32.trunc_f64_s (f64.sqrt (local.get $x)))
+              (i32.popcnt (i32.reinterpret_f32 (f32.const 1.0)))
+            )
+          )
+        )
+        WAT
+        mod = Awsm::Script::Parser.parse(wat).commands.first.as(Awsm::Script::ModuleCommand).ast_module.not_nil!
+
+        # 1. Gas-metered JIT traps with GasExhausted on a long loop, succeeds on a short loop
+        gas_inst = Awsm::Runtime::ModuleInstance.new(
+          Awsm::Runtime::Store.new, mod, Awsm::Runtime::Linker.new,
+          Awsm::Runtime::ExecutionLimits.new(max_instructions: 100_u64)
+        )
+        gas_inst.call("spin", [Awsm::Runtime::Value.i32(5)])[0].as_i32.should eq(5)
+        expect_raises(Awsm::Error::GasExhausted) do
+          gas_inst.call("spin", [Awsm::Runtime::Value.i32(1000)])
+        end
+
+        # 2. RuntimeHelper ops (memory.grow + reload mem_base/mem_size, memory.fill, memory.copy, f64.sqrt, trunc, popcnt, reinterpret)
+        inst = Awsm::Runtime::ModuleInstance.new(
+          Awsm::Runtime::Store.new, mod, Awsm::Runtime::Linker.new, Awsm::Runtime::ExecutionLimits.unlimited
+        )
+        # old_pages=1, filled byte=0x2A (42) at page 1 (offset 65536), copied to 65600 -> 1 + 42 = 43
+        inst.call("grow_fill_copy", [] of Awsm::Runtime::Value)[0].as_i32.should eq(43)
+        # sqrt(81.0)=9, f32(1.0)=0x3F800000 has popcnt=7 -> 9 + 7 = 16
+        2.times do
+          inst.call("fp_helper_ops", [Awsm::Runtime::Value.f64(81.0)])[0].as_i32.should eq(16)
+        end
+      end
     end
 
     describe "Sandbox Isolation Guarantees" do

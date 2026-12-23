@@ -10,6 +10,8 @@ module Awsm::Runtime::JIT
     IntegerOverflow   = 3
     OutOfBoundsMemory = 4
     CallStackOverflow = 5
+    GasExhausted      = 6
+    RuntimeHelperTrap = 7
   end
 
   # Architecture-independent C-ABI context struct passed as the 1st argument
@@ -31,7 +33,11 @@ module Awsm::Runtime::JIT
     property _pad2 : UInt32 = 0_u32              # offset 76
     property globals_ptr : Pointer(UInt64)       # offset 80
     property globals_count : UInt32              # offset 88
-    property _pad3 : UInt32 = 0_u32              # offset 92 (96-byte aligned)
+    property _pad3 : UInt32 = 0_u32              # offset 92
+    property gas_used : UInt64                   # offset 96
+    property gas_limit : UInt64                  # offset 104
+    property helper_fn : Pointer(Void)           # offset 112
+    property helper_data : Pointer(Void)         # offset 120 (128-byte aligned)
 
     def initialize(
       @mem_base : Pointer(UInt8),
@@ -47,6 +53,10 @@ module Awsm::Runtime::JIT
       @func_table_size : UInt32 = 0_u32,
       @globals_ptr : Pointer(UInt64) = Pointer(UInt64).null,
       @globals_count : UInt32 = 0_u32,
+      @gas_used : UInt64 = 0_u64,
+      @gas_limit : UInt64 = UInt64::MAX,
+      @helper_fn : Pointer(Void) = Pointer(Void).null,
+      @helper_data : Pointer(Void) = Pointer(Void).null,
     )
     end
   end

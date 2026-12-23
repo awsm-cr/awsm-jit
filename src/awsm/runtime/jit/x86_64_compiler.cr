@@ -36,17 +36,41 @@ module Awsm::Runtime::JIT
     GPR_POOL = StaticArray[Asm::R8, Asm::R9, Asm::R10, Asm::R11]
     FPR_POOL = StaticArray[Asm::XMM2, Asm::XMM3, Asm::XMM4, Asm::XMM5, Asm::XMM6]
 
-    OFF_MEM_BASE    =  0
-    OFF_MEM_SIZE    =  8
-    OFF_STACK_PTR   = 16
-    OFF_LOCALS_PTR  = 24
-    OFF_YIELD_FN    = 32
-    OFF_FUEL        = 40
-    OFF_TRAP_CODE   = 48
-    OFF_CALL_DEPTH  = 52
-    OFF_MAX_DEPTH   = 56
-    OFF_FUNC_TABLE  = 64
-    OFF_GLOBALS_PTR = 80
+    OFF_MEM_BASE    =   0
+    OFF_MEM_SIZE    =   8
+    OFF_STACK_PTR   =  16
+    OFF_LOCALS_PTR  =  24
+    OFF_YIELD_FN    =  32
+    OFF_FUEL        =  40
+    OFF_TRAP_CODE   =  48
+    OFF_CALL_DEPTH  =  52
+    OFF_MAX_DEPTH   =  56
+    OFF_FUNC_TABLE  =  64
+    OFF_GLOBALS_PTR =  80
+    OFF_GAS_USED    =  96
+    OFF_GAS_LIMIT   = 104
+    OFF_HELPER_FN   = 112
+
+    @[AlwaysInline]
+    private def self.op_gas_weight(op : FlatOpKind, is_trailing_return : Bool) : Int32
+      return 0 if is_trailing_return
+      case op
+      when .local_inc_i32?, .local_add_local_i32?, .branch_local_ge_u?,
+           .branch_local_ge_u_imm?, .branch_local_lt_s_imm_zero?
+        4
+      when .local_get_local_get_i32_store?, .local_get_const_i32_store8?,
+           .local_get_sub_const_i32?, .local_get_add_const_i32?,
+           .local_get_local_get_i32_add?, .local_get_local_get_i32_mul?,
+           .local_get_local_get_f64_add?, .local_get_local_get_f64_sub?,
+           .local_get_local_get_f64_mul?
+        3
+      when .local_get_i32_load?, .local_get_i32_load8_u?,
+           .add_local_i32?, .shl_const_i32?, .f64_add_local?
+        2
+      else
+        1
+      end
+    end
 
     FUEL_REFILL = 10_000_i32
 
@@ -184,6 +208,7 @@ module Awsm::Runtime::JIT
       self_func_idx : UInt32? = nil,
       tier : Tier = Tier::Baseline,
       module_func_sigs : Array({Int32, Int32})? = nil,
+      gas_metering : Bool = false,
     ) : Bytes?
       return nil if compiled.local_count > 256
 
@@ -284,9 +309,58 @@ module Awsm::Runtime::JIT
         tos.flush if jump_targets[bc_pc]
         pc_to_native[bc_pc] = a.pos
 
+        # Optional native JIT gas metering (zero instructions emitted when disabled!)
+        if gas_metering
+          weight = op_gas_weight(instr.op, bc_pc == ops.size - 1 && instr.op.return?)
+          if weight > 0
+            a.mov_load64(Asm::RAX, REG_CTX, OFF_GAS_USED)
+            a.add_imm(Asm::RAX, weight)
+            a.mov_store64(REG_CTX, OFF_GAS_USED, Asm::RAX)
+            a.mov_load64(Asm::RCX, REG_CTX, OFF_GAS_LIMIT)
+            a.cmp(Asm::RAX, Asm::RCX)
+            trap_patches << {a.jcc_rel32(Cond::A, 0), TrapCode::GasExhausted}
+          end
+        end
+
         case instr.op
-        when .nop?
+        when .nop?, .reinterpret_nop?
           # no-op
+        when .runtime_helper?
+          tos.flush
+          effective.local_count.times do |li|
+            if r = gpr_map[li]
+              a.mov_store64(REG_LOCALS, li * 8, r)
+            elsif d = fpr_map[li]
+              a.movsd_store(REG_LOCALS, li * 8, d)
+            end
+          end
+          a.mov_store64(REG_CTX, OFF_STACK_PTR, REG_VSP)
+          a.mov_store64(REG_CTX, OFF_LOCALS_PTR, REG_LOCALS)
+          a.mov_store64(REG_CTX, OFF_FUEL, REG_FUEL)
+          a.push(Asm::RBP)
+          a.mov(Asm::RBP, Asm::RSP)
+          a.and_imm8(Asm::RSP, -16_i8)
+          a.mov(Asm::RDI, REG_CTX)
+          a.mov_imm32(Asm::RSI, instr.a)
+          a.mov_load64(Asm::RAX, REG_CTX, OFF_HELPER_FN)
+          a.call_reg(Asm::RAX)
+          a.mov(Asm::RSP, Asm::RBP)
+          a.pop(Asm::RBP)
+          a.mov_load64(REG_VSP, REG_CTX, OFF_STACK_PTR)
+          a.mov_load64(REG_MEM_BASE, REG_CTX, OFF_MEM_BASE)
+          a.mov_load64(REG_FUEL, REG_CTX, OFF_FUEL)
+          effective.local_count.times do |li|
+            if r = gpr_map[li]
+              a.mov_load64(r, REG_LOCALS, li * 8)
+            elsif d = fpr_map[li]
+              a.movsd_load(d, REG_LOCALS, li * 8)
+            end
+          end
+          a.mov_load32(Asm::RAX, REG_CTX, OFF_TRAP_CODE)
+          a.test_w(Asm::RAX, Asm::RAX)
+          skip_trap = a.jcc_rel32(Cond::E, 0)
+          return_patches << a.jmp_rel32(0)
+          a.patch_rel32(skip_trap, a.pos)
         when .unreachable?
           tos.flush
           trap_patches << {a.jmp_rel32(0), TrapCode::Unreachable}
@@ -1361,7 +1435,7 @@ module Awsm::Runtime::JIT
       # --- Trap Stubs ---
       trap_targets = {} of TrapCode => Int32
       {TrapCode::Unreachable, TrapCode::DivisionByZero, TrapCode::IntegerOverflow,
-       TrapCode::OutOfBoundsMemory, TrapCode::CallStackOverflow}.each do |code|
+       TrapCode::OutOfBoundsMemory, TrapCode::CallStackOverflow, TrapCode::GasExhausted}.each do |code|
         trap_targets[code] = a.pos
         a.mov_imm32(Asm::RAX, code.value.to_u32)
         a.mov_store32(REG_CTX, OFF_TRAP_CODE, Asm::RAX)
@@ -1383,9 +1457,10 @@ module Awsm::Runtime::JIT
       self_func_idx : UInt32? = nil,
       tier : Tier = Tier::Baseline,
       module_func_sigs : Array({Int32, Int32})? = nil,
+      gas_metering : Bool = false,
     ) : CompiledJitFunction?
       return nil unless supported?
-      bytes = emit_code(compiled, self_func_idx, tier, module_func_sigs)
+      bytes = emit_code(compiled, self_func_idx, tier, module_func_sigs, gas_metering)
       return nil unless bytes
       buffer = ExecutableBuffer.new(bytes)
       CompiledJitFunction.new(
