@@ -44,16 +44,17 @@ module Awsm::Runtime::JIT
     ]
 
     # Context field byte offsets (matches JitContext in context.cr)
-    OFF_MEM_BASE   =  0
-    OFF_MEM_SIZE   =  8
-    OFF_STACK_PTR  = 16
-    OFF_LOCALS_PTR = 24
-    OFF_YIELD_FN   = 32
-    OFF_FUEL       = 40
-    OFF_TRAP_CODE  = 48
-    OFF_CALL_DEPTH = 52
-    OFF_MAX_DEPTH  = 56
-    OFF_FUNC_TABLE = 64
+    OFF_MEM_BASE    =  0
+    OFF_MEM_SIZE    =  8
+    OFF_STACK_PTR   = 16
+    OFF_LOCALS_PTR  = 24
+    OFF_YIELD_FN    = 32
+    OFF_FUEL        = 40
+    OFF_TRAP_CODE   = 48
+    OFF_CALL_DEPTH  = 52
+    OFF_MAX_DEPTH   = 56
+    OFF_FUNC_TABLE  = 64
+    OFF_GLOBALS_PTR = 80
 
     FUEL_REFILL = 10_000_u32
 
@@ -216,6 +217,10 @@ module Awsm::Runtime::JIT
         when .branch_local_ge_u?, .branch_local_ge_u_imm?, .branch_local_lt_s_imm_zero?
           t = instr.b.to_i32
           jump_targets[t] = true if t >= 0 && t <= ops.size
+        when .br_table?
+          effective.br_tables[instr.a].each do |t|
+            jump_targets[t] = true if t >= 0 && t <= ops.size
+          end
         end
       end
 
@@ -338,6 +343,31 @@ module Awsm::Runtime::JIT
             tos.peek_gpr(Asm::X0)
             a.str(Asm::X0, REG_LOCALS, idx * 8)
           end
+        when .global_get?
+          tos.flush
+          a.ldr(Asm::X0, REG_CTX, OFF_GLOBALS_PTR)
+          off = instr.a.to_i32 * 8
+          if off <= 32760
+            a.ldr(REG_TOS, Asm::X0, off)
+          else
+            a.mov_imm32(Asm::X1, off.to_u32)
+            a.ldr_reg(REG_TOS, Asm::X0, Asm::X1)
+          end
+          tos.kind = TosKind::Gpr
+        when .global_set?
+          tos.pop_gpr(Asm::X1)
+          a.ldr(Asm::X0, REG_CTX, OFF_GLOBALS_PTR)
+          off = instr.a.to_i32 * 8
+          if off <= 32760
+            a.str(Asm::X1, Asm::X0, off)
+          else
+            a.mov_imm32(Asm::X2, off.to_u32)
+            a.str_reg(Asm::X1, Asm::X0, Asm::X2)
+          end
+        when .memory_size?
+          tos.flush
+          a.lsr_imm(REG_TOS, REG_MEM_SIZE, 16_u32)
+          tos.kind = TosKind::Gpr
 
           # --- Fused Super-Instructions (Tier::Optimized, ZERO virtual stack traffic!) ---
         when .local_inc_i32?
@@ -616,6 +646,29 @@ module Awsm::Runtime::JIT
           tos.pop_gpr(Asm::X0)
           branch_patches << {a.pos, target_bc, :cbz_w, nil, Asm::X0}
           a.cbz_w(Asm::X0, 0)
+        when .br_table?
+          tbl = effective.br_tables[instr.a]
+          tos.pop_gpr(Asm::X0)
+          if tbl.any? { |t| t <= bc_pc }
+            a.subs_imm(REG_FUEL, REG_FUEL, 1_u32)
+            skip_yield = a.pos
+            a.b_cond(Cond::GT, 0)
+            yield_patches << a.pos
+            a.bl(0)
+            a.patch_b_cond(skip_yield, Cond::GT, a.pos)
+          end
+          (0...(tbl.size - 1)).each do |case_i|
+            if case_i <= 4095
+              a.cmp_w_imm(Asm::X0, case_i.to_u32)
+            else
+              a.mov_imm32(Asm::X1, case_i.to_u32)
+              a.cmp_w(Asm::X0, Asm::X1)
+            end
+            branch_patches << {a.pos, tbl[case_i], :b_cond, Cond::EQ, 0_u32}
+            a.b_cond(Cond::EQ, 0)
+          end
+          branch_patches << {a.pos, tbl.last, :b, nil, 0_u32}
+          a.b(0)
         when .return?
           tos.flush
           return_patches << a.pos
@@ -683,6 +736,10 @@ module Awsm::Runtime::JIT
         when .i32_rotr?
           tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           a.rorv_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
+        when .i32_rotl?
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.neg_w(Asm::X1, Asm::X1)
+          a.rorv_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_clz?
           tos.pop_gpr(Asm::X0)
           a.clz_w(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
@@ -724,6 +781,41 @@ module Awsm::Runtime::JIT
         when .i64_mul?
           tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           a.mul(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
+        when .i64_div_s?
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.cmp_imm(Asm::X1, 0_u32)
+          trap_patches << {a.pos, TrapCode::DivisionByZero, Cond::EQ, 0_u32}
+          a.b_cond(Cond::EQ, 0)
+          a.mov_imm64(Asm::X2, 0x8000_0000_0000_0000_u64)
+          a.cmp(Asm::X0, Asm::X2)
+          skip_ovf = a.pos
+          a.b_cond(Cond::NE, 0)
+          a.mov_imm64(Asm::X2, 0xFFFF_FFFF_FFFF_FFFF_u64)
+          a.cmp(Asm::X1, Asm::X2)
+          trap_patches << {a.pos, TrapCode::IntegerOverflow, Cond::EQ, 0_u32}
+          a.b_cond(Cond::EQ, 0)
+          a.patch_b_cond(skip_ovf, Cond::NE, a.pos)
+          a.sdiv(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
+        when .i64_div_u?
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.cmp_imm(Asm::X1, 0_u32)
+          trap_patches << {a.pos, TrapCode::DivisionByZero, Cond::EQ, 0_u32}
+          a.b_cond(Cond::EQ, 0)
+          a.udiv(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
+        when .i64_rem_s?
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.cmp_imm(Asm::X1, 0_u32)
+          trap_patches << {a.pos, TrapCode::DivisionByZero, Cond::EQ, 0_u32}
+          a.b_cond(Cond::EQ, 0)
+          a.sdiv(Asm::X2, Asm::X0, Asm::X1)
+          a.msub(REG_TOS, Asm::X2, Asm::X1, Asm::X0); tos.kind = TosKind::Gpr
+        when .i64_rem_u?
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.cmp_imm(Asm::X1, 0_u32)
+          trap_patches << {a.pos, TrapCode::DivisionByZero, Cond::EQ, 0_u32}
+          a.b_cond(Cond::EQ, 0)
+          a.udiv(Asm::X2, Asm::X0, Asm::X1)
+          a.msub(REG_TOS, Asm::X2, Asm::X1, Asm::X0); tos.kind = TosKind::Gpr
         when .i64_and?
           tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           a.and_x(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
@@ -742,6 +834,20 @@ module Awsm::Runtime::JIT
         when .i64_shr_u?
           tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           a.lsrv(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
+        when .i64_rotr?
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.rorv(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
+        when .i64_rotl?
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.neg_x(Asm::X1, Asm::X1)
+          a.rorv(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
+        when .i64_clz?
+          tos.pop_gpr(Asm::X0)
+          a.clz_x(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
+        when .i64_ctz?
+          tos.pop_gpr(Asm::X0)
+          a.rbit_x(REG_TOS, Asm::X0)
+          a.clz_x(REG_TOS, REG_TOS); tos.kind = TosKind::Gpr
         when .i64_eqz?
           tos.pop_gpr(Asm::X0)
           a.cmp_imm(Asm::X0, 0_u32)
@@ -774,12 +880,76 @@ module Awsm::Runtime::JIT
         when .i64_extend_i32_u?
           tos.pop_gpr(Asm::X0)
           a.mov_w(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
+        when .i32_extend8_s?
+          tos.pop_gpr(Asm::X0)
+          a.sxtb_w(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
+        when .i32_extend16_s?
+          tos.pop_gpr(Asm::X0)
+          a.sxth_w(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
+        when .i64_extend8_s?
+          tos.pop_gpr(Asm::X0)
+          a.sxtb_x(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
+        when .i64_extend16_s?
+          tos.pop_gpr(Asm::X0)
+          a.sxth_x(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
+        when .i64_extend32_s?
+          tos.pop_gpr(Asm::X0)
+          a.sxtw(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
         when .f64_convert_i32_s?
           tos.pop_gpr(Asm::X0)
           a.scvtf_d_w(FPR_TOS, Asm::X0); tos.kind = TosKind::Fpr
         when .f64_convert_i32_u?
           tos.pop_gpr(Asm::X0)
           a.ucvtf_d_w(FPR_TOS, Asm::X0); tos.kind = TosKind::Fpr
+        when .f64_convert_i64_s?
+          tos.pop_gpr(Asm::X0)
+          a.scvtf_d_x(FPR_TOS, Asm::X0); tos.kind = TosKind::Fpr
+        when .f64_convert_i64_u?
+          tos.pop_gpr(Asm::X0)
+          a.ucvtf_d_x(FPR_TOS, Asm::X0); tos.kind = TosKind::Fpr
+        when .f32_convert_i32_s?
+          tos.pop_gpr(Asm::X0)
+          a.scvtf_s_w(Asm::D0, Asm::X0)
+          a.fmov_w_from_s(REG_TOS, Asm::D0); tos.kind = TosKind::Gpr
+        when .f32_convert_i32_u?
+          tos.pop_gpr(Asm::X0)
+          a.ucvtf_s_w(Asm::D0, Asm::X0)
+          a.fmov_w_from_s(REG_TOS, Asm::D0); tos.kind = TosKind::Gpr
+        when .f32_demote_f64?
+          tos.pop_fpr(Asm::D0)
+          a.fcvt_s_d(Asm::D0, Asm::D0)
+          a.fmov_w_from_s(REG_TOS, Asm::D0); tos.kind = TosKind::Gpr
+        when .f64_promote_f32?
+          tos.pop_gpr(Asm::X0)
+          a.fmov_s_from_w(Asm::D0, Asm::X0)
+          a.fcvt_d_s(FPR_TOS, Asm::D0); tos.kind = TosKind::Fpr
+
+          # --- f32 arithmetic & comparisons (IEEE 754 NaN-exact) ---
+        when .f32_add?, .f32_sub?, .f32_mul?, .f32_div?
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.fmov_s_from_w(Asm::D0, Asm::X0)
+          a.fmov_s_from_w(Asm::D1, Asm::X1)
+          case instr.op
+          when .f32_add? then a.fadd_s(Asm::D0, Asm::D0, Asm::D1)
+          when .f32_sub? then a.fsub_s(Asm::D0, Asm::D0, Asm::D1)
+          when .f32_mul? then a.fmul_s(Asm::D0, Asm::D0, Asm::D1)
+          else                a.fdiv_s(Asm::D0, Asm::D0, Asm::D1)
+          end
+          a.fmov_w_from_s(REG_TOS, Asm::D0); tos.kind = TosKind::Gpr
+        when .f32_eq?, .f32_ne?, .f32_lt?, .f32_gt?, .f32_le?, .f32_ge?
+          cond = case instr.op
+                 when .f32_eq? then Cond::EQ
+                 when .f32_ne? then Cond::NE
+                 when .f32_lt? then Cond::MI
+                 when .f32_gt? then Cond::GT
+                 when .f32_le? then Cond::LS
+                 else               Cond::GE
+                 end
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.fmov_s_from_w(Asm::D0, Asm::X0)
+          a.fmov_s_from_w(Asm::D1, Asm::X1)
+          a.fcmp_s(Asm::D0, Asm::D1)
+          a.cset_w(REG_TOS, cond); tos.kind = TosKind::Gpr
 
           # --- f64 arithmetic & comparisons (native FP domain, IEEE 754 NaN-exact) ---
         when .f64_add?
@@ -808,7 +978,7 @@ module Awsm::Runtime::JIT
           a.cset_w(REG_TOS, cond); tos.kind = TosKind::Gpr
 
           # --- Sandboxed Linear Memory Load/Store (bounds-checked before every access!) ---
-        when .i32_load?
+        when .i32_load?, .f32_load?, .i64_load32_u?
           offset = instr.b.unsafe_as(UInt64)
           tos.pop_gpr(Asm::X0)
           a.mov_w(Asm::X0, Asm::X0)
@@ -822,7 +992,21 @@ module Awsm::Runtime::JIT
           a.b_cond(Cond::HI, 0)
           a.ldr_w_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
           tos.kind = TosKind::Gpr
-        when .i32_store?
+        when .i64_load32_s?
+          offset = instr.b.unsafe_as(UInt64)
+          tos.pop_gpr(Asm::X0)
+          a.mov_w(Asm::X0, Asm::X0)
+          if offset != 0
+            a.mov_imm64(Asm::X2, offset)
+            a.add(Asm::X0, Asm::X0, Asm::X2)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 4_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          a.ldrsw_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          tos.kind = TosKind::Gpr
+        when .i32_store?, .f32_store?, .i64_store32?
           offset = instr.b.unsafe_as(UInt64)
           tos.pop_gpr(Asm::X1) # value
           tos.pop_gpr(Asm::X0) # base
@@ -836,7 +1020,7 @@ module Awsm::Runtime::JIT
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
           a.str_w_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
-        when .i64_load?
+        when .i64_load?, .f64_load?
           offset = instr.b.unsafe_as(UInt64)
           tos.pop_gpr(Asm::X0)
           a.mov_w(Asm::X0, Asm::X0)
@@ -850,7 +1034,7 @@ module Awsm::Runtime::JIT
           a.b_cond(Cond::HI, 0)
           a.ldr_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
           tos.kind = TosKind::Gpr
-        when .i64_store?
+        when .i64_store?, .f64_store?
           offset = instr.b.unsafe_as(UInt64)
           tos.pop_gpr(Asm::X1)
           tos.pop_gpr(Asm::X0)
@@ -864,7 +1048,7 @@ module Awsm::Runtime::JIT
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
           a.str_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
-        when .i32_load8_u?
+        when .i32_load8_u?, .i64_load8_u?
           offset = instr.b.unsafe_as(UInt64)
           tos.pop_gpr(Asm::X0)
           a.mov_w(Asm::X0, Asm::X0)
@@ -878,7 +1062,57 @@ module Awsm::Runtime::JIT
           a.b_cond(Cond::HI, 0)
           a.ldrb_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
           tos.kind = TosKind::Gpr
-        when .i32_store8?
+        when .i32_load8_s?, .i64_load8_s?
+          offset = instr.b.unsafe_as(UInt64)
+          tos.pop_gpr(Asm::X0)
+          a.mov_w(Asm::X0, Asm::X0)
+          if offset != 0
+            a.mov_imm64(Asm::X2, offset)
+            a.add(Asm::X0, Asm::X0, Asm::X2)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 1_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          if instr.op.i32_load8_s?
+            a.ldrsb_w_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          else
+            a.ldrsb_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          end
+          tos.kind = TosKind::Gpr
+        when .i32_load16_u?, .i64_load16_u?
+          offset = instr.b.unsafe_as(UInt64)
+          tos.pop_gpr(Asm::X0)
+          a.mov_w(Asm::X0, Asm::X0)
+          if offset != 0
+            a.mov_imm64(Asm::X2, offset)
+            a.add(Asm::X0, Asm::X0, Asm::X2)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 2_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          a.ldrh_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          tos.kind = TosKind::Gpr
+        when .i32_load16_s?, .i64_load16_s?
+          offset = instr.b.unsafe_as(UInt64)
+          tos.pop_gpr(Asm::X0)
+          a.mov_w(Asm::X0, Asm::X0)
+          if offset != 0
+            a.mov_imm64(Asm::X2, offset)
+            a.add(Asm::X0, Asm::X0, Asm::X2)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 2_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          if instr.op.i32_load16_s?
+            a.ldrsh_w_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          else
+            a.ldrsh_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          end
+          tos.kind = TosKind::Gpr
+        when .i32_store8?, .i64_store8?
           offset = instr.b.unsafe_as(UInt64)
           tos.pop_gpr(Asm::X1)
           tos.pop_gpr(Asm::X0)
@@ -892,6 +1126,20 @@ module Awsm::Runtime::JIT
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
           a.strb_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
+        when .i32_store16?, .i64_store16?
+          offset = instr.b.unsafe_as(UInt64)
+          tos.pop_gpr(Asm::X1)
+          tos.pop_gpr(Asm::X0)
+          a.mov_w(Asm::X0, Asm::X0)
+          if offset != 0
+            a.mov_imm64(Asm::X2, offset)
+            a.add(Asm::X0, Asm::X0, Asm::X2)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 2_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          a.strh_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
 
           # --- Direct Calls (Self-Recursion & Cross-Function Native JIT Calls!) ---
         when .call?

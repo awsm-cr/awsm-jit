@@ -28,7 +28,10 @@ module Awsm::Runtime::JIT
     property _pad : Int32 = 0                    # offset 60
     property func_table : Pointer(Pointer(Void)) # offset 64
     property func_table_size : UInt32            # offset 72
-    property _pad2 : UInt32 = 0_u32              # offset 76 (80-byte aligned)
+    property _pad2 : UInt32 = 0_u32              # offset 76
+    property globals_ptr : Pointer(UInt64)       # offset 80
+    property globals_count : UInt32              # offset 88
+    property _pad3 : UInt32 = 0_u32              # offset 92 (96-byte aligned)
 
     def initialize(
       @mem_base : Pointer(UInt8),
@@ -42,6 +45,8 @@ module Awsm::Runtime::JIT
       @max_call_depth : Int32 = 1024,
       @func_table : Pointer(Pointer(Void)) = Pointer(Pointer(Void)).null,
       @func_table_size : UInt32 = 0_u32,
+      @globals_ptr : Pointer(UInt64) = Pointer(UInt64).null,
+      @globals_count : UInt32 = 0_u32,
     )
     end
   end

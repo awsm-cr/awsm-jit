@@ -92,6 +92,8 @@ module Awsm::Runtime::JIT
       config : JitConfig = JitConfig.default,
       func_table : Pointer(Pointer(Void)) = Pointer(Pointer(Void)).null,
       func_table_size : UInt32 = 0_u32,
+      globals_ptr : Pointer(UInt64) = Pointer(UInt64).null,
+      globals_count : UInt32 = 0_u32,
     ) : Array(Value)
       scratch, pooled = acquire_scratch
       stack = scratch.stack
@@ -120,7 +122,9 @@ module Awsm::Runtime::JIT
           call_depth: 0,
           max_call_depth: max_call_depth,
           func_table: func_table,
-          func_table_size: func_table_size
+          func_table_size: func_table_size,
+          globals_ptr: globals_ptr,
+          globals_count: globals_count
         )
 
         # Invoke native machine code (AArch64 or x86_64) on the current Crystal Fiber stack!
@@ -178,6 +182,8 @@ module Awsm::Runtime::JIT
       config : JitConfig = JitConfig.default,
       func_table : Pointer(Pointer(Void)) = Pointer(Pointer(Void)).null,
       func_table_size : UInt32 = 0_u32,
+      globals_ptr : Pointer(UInt64) = Pointer(UInt64).null,
+      globals_count : UInt32 = 0_u32,
     ) : Int32
       scratch, pooled = acquire_scratch
       stack = scratch.stack
@@ -202,7 +208,9 @@ module Awsm::Runtime::JIT
           call_depth: 0,
           max_call_depth: max_call_depth,
           func_table: func_table,
-          func_table_size: func_table_size
+          func_table_size: func_table_size,
+          globals_ptr: globals_ptr,
+          globals_count: globals_count
         )
         jit_fn.entry.call(pointerof(ctx))
         if ctx.trap_code != 0

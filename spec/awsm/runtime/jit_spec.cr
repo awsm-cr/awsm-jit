@@ -72,7 +72,7 @@ describe "Multi-Tier Sandboxed Fiber-Cooperative JIT (AArch64 & x86_64)" do
           Awsm::Runtime::Store.new, mod, Awsm::Runtime::Linker.new, Awsm::Runtime::ExecutionLimits.unlimited
         )
 
-        # Call 1 warms up on Tier 1 FlatVM; Call 2+ runs on Tier 2 Native AArch64 JIT!
+        # Call 1 compiles at Tier::Baseline; Call 2+ re-optimizes to Tier::Optimized!
         3.times do
           inst.call("sum", [Awsm::Runtime::Value.i32(1000)])[0].as_i32.should eq(499_500)
           inst.call("fib", [Awsm::Runtime::Value.i32(15)])[0].as_i32.should eq(610)
@@ -208,6 +208,79 @@ describe "Multi-Tier Sandboxed Fiber-Cooperative JIT (AArch64 & x86_64)" do
         end
         expect_raises(Awsm::Error::CallStackLimitExceeded) do
           inst.call("is_even", [Awsm::Runtime::Value.i32(200)])
+        end
+      end
+
+      it "lowers globals, memory.size, br_table, f32, sub-word memory, i64 div/rem/cmp, and sign-extends natively from call 1" do
+        wat = <<-WAT
+        (module
+          (memory 2)
+          (global $sp (mut i32) (i32.const 65536))
+          (func (export "alloc_frame") (param $bytes i32) (result i32)
+            (global.set $sp (i32.sub (global.get $sp) (local.get $bytes)))
+            (global.get $sp)
+          )
+          (func (export "mem_pages") (result i32)
+            (memory.size)
+          )
+          (func (export "dispatch") (param $x i32) (result i32)
+            (block $d
+              (block $c2
+                (block $c1
+                  (block $c0
+                    (br_table $c0 $c1 $c2 $d (local.get $x))
+                  )
+                  (return (i32.const 100))
+                )
+                (return (i32.const 200))
+              )
+              (return (i32.const 300))
+            )
+            (i32.const 999)
+          )
+          (func (export "f32_math") (param $a i32) (param $b i32) (result f64)
+            (local $fa f32)
+            (local $fb f32)
+            (local.set $fa (f32.convert_i32_s (local.get $a)))
+            (local.set $fb (f32.convert_i32_u (local.get $b)))
+            (f64.promote_f32 (f32.div (f32.add (f32.mul (local.get $fa) (local.get $fb)) (f32.const 1.5)) (local.get $fb)))
+          )
+          (func (export "subword_mem") (param $addr i32) (result i32)
+            (i32.store16 (local.get $addr) (i32.const 0xFF80))
+            (i32.add (i32.load8_s (local.get $addr)) (i32.load16_s (local.get $addr)))
+          )
+          (func (export "i64_ops") (param $a i64) (param $b i64) (result i64)
+            (i64.add (i64.div_s (local.get $a) (local.get $b)) (i64.rem_s (local.get $a) (local.get $b)))
+          )
+          (func (export "rot_ext") (param $x i32) (result i32)
+            (i32.add (i32.rotl (local.get $x) (i32.const 4)) (i32.extend8_s (local.get $x)))
+          )
+        )
+        WAT
+        mod = Awsm::Script::Parser.parse(wat).commands.first.as(Awsm::Script::ModuleCommand).ast_module.not_nil!
+        inst = Awsm::Runtime::ModuleInstance.new(
+          Awsm::Runtime::Store.new, mod, Awsm::Runtime::Linker.new, Awsm::Runtime::ExecutionLimits.unlimited
+        )
+
+        # Call 1 runs Baseline JIT immediately; Call 2+ runs Optimized JIT!
+        inst.call("alloc_frame", [Awsm::Runtime::Value.i32(64)])[0].as_i32.should eq(65472)
+        inst.call("alloc_frame", [Awsm::Runtime::Value.i32(32)])[0].as_i32.should eq(65440)
+        inst.call("mem_pages", [] of Awsm::Runtime::Value)[0].as_i32.should eq(2)
+
+        2.times do
+          inst.call("dispatch", [Awsm::Runtime::Value.i32(0)])[0].as_i32.should eq(100)
+          inst.call("dispatch", [Awsm::Runtime::Value.i32(1)])[0].as_i32.should eq(200)
+          inst.call("dispatch", [Awsm::Runtime::Value.i32(2)])[0].as_i32.should eq(300)
+          inst.call("dispatch", [Awsm::Runtime::Value.i32(42)])[0].as_i32.should eq(999)
+          inst.call("f32_math", [Awsm::Runtime::Value.i32(-3), Awsm::Runtime::Value.i32(2)])[0].as_f64.should be_close((-6.0 + 1.5) / 2.0, 1e-6)
+          # 0xFF80 little-endian: byte 0 = 0x80 (-128_i8), i16 = -128_i16 -> -256
+          inst.call("subword_mem", [Awsm::Runtime::Value.i32(16)])[0].as_i32.should eq(-256)
+          inst.call("i64_ops", [Awsm::Runtime::Value.i64(100_i64), Awsm::Runtime::Value.i64(7_i64)])[0].as_i64.should eq(14_i64 + 2_i64)
+          inst.call("rot_ext", [Awsm::Runtime::Value.i32(0x80)])[0].as_i32.should eq(0x800 - 128)
+        end
+
+        expect_raises(Awsm::Error::IntegerOverflow) do
+          inst.call("i64_ops", [Awsm::Runtime::Value.i64(Int64::MIN), Awsm::Runtime::Value.i64(-1_i64)])
         end
       end
     end

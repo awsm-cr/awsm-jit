@@ -79,6 +79,11 @@ module Awsm::Runtime::JIT
           has_jumps = true
           t = op.a.to_i32
           targets.unsafe_put(t, true) if t >= 0 && t <= n
+        elsif op.op.br_table?
+          has_jumps = true
+          compiled.br_tables[op.a].each do |t|
+            targets.unsafe_put(t, true) if t >= 0 && t <= n
+          end
         end
         j += 1
       end
@@ -315,13 +320,16 @@ module Awsm::Runtime::JIT
         end
       end
 
+      new_br_tables = compiled.br_tables.empty? ? compiled.br_tables : compiled.br_tables.map { |tbl| tbl.map { |t| old_to_new.unsafe_fetch(t) } }
+
       CompiledFunction.new(
         ops: result.to_unsafe.to_slice(result.size),
         param_count: compiled.param_count,
         local_count: compiled.local_count,
         result_count: compiled.result_count,
         result_types: compiled.result_types,
-        local_types: compiled.local_types
+        local_types: compiled.local_types,
+        br_tables: new_br_tables
       )
     end
   end
