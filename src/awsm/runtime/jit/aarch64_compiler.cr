@@ -244,6 +244,42 @@ module Awsm::Runtime::JIT
             a.add_w_imm(Asm::X0, Asm::X0, instr.b.to_u32!)
           end
           a.str_post(Asm::X0, REG_VSP, 8)
+        when .local_get_i32_load?
+          if r = local_reg(instr.a, regalloc)
+            a.mov_w(Asm::X0, r)
+          else
+            a.ldr_w(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
+          end
+          off = instr.b.to_u64!
+          if off != 0
+            a.mov_imm64(Asm::X1, off)
+            a.add(Asm::X0, Asm::X0, Asm::X1)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 4_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          a.ldr_w_reg(Asm::X0, REG_MEM_BASE, Asm::X0)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .local_get_local_get_i32_store?
+          addr_i = instr.a >> 16
+          val_i = instr.a & 0xFFFF_u32
+          if ra = local_reg(addr_i, regalloc)
+            a.mov_w(Asm::X0, ra)
+          else
+            a.ldr_w(Asm::X0, REG_LOCALS, addr_i.to_i32 * 8)
+          end
+          off = instr.b.to_u64!
+          if off != 0
+            a.mov_imm64(Asm::X2, off)
+            a.add(Asm::X0, Asm::X0, Asm::X2)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 4_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          rv = local_reg(val_i, regalloc) || (a.ldr_w(Asm::X1, REG_LOCALS, val_i.to_i32 * 8); Asm::X1)
+          a.str_w_reg(rv, REG_MEM_BASE, Asm::X0)
         when .drop?
           a.sub_imm(REG_VSP, REG_VSP, 8_u32)
         when .select?

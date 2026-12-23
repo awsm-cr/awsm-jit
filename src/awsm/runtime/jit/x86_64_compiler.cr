@@ -238,6 +238,45 @@ module Awsm::Runtime::JIT
           a.add_w(Asm::RAX, Asm::RCX)
           a.mov_store64(REG_VSP, 0, Asm::RAX)
           a.add_imm(REG_VSP, 8)
+        when .local_get_i32_load?
+          if r = local_reg(instr.a, regalloc)
+            a.mov_w(Asm::RAX, r)
+          else
+            a.mov_load32(Asm::RAX, REG_LOCALS, instr.a.to_i32 * 8)
+          end
+          off = instr.b.to_u64!
+          if off != 0
+            a.mov_imm64(Asm::RCX, off)
+            a.add(Asm::RAX, Asm::RCX)
+          end
+          a.mov(Asm::RDX, Asm::RAX)
+          a.add_imm(Asm::RDX, 4)
+          a.mov_load64(Asm::RCX, REG_CTX, OFF_MEM_SIZE)
+          a.cmp(Asm::RDX, Asm::RCX)
+          trap_patches << {a.jcc_rel32(Cond::A, 0), TrapCode::OutOfBoundsMemory}
+          a.mov_load32_idx(Asm::RAX, REG_MEM_BASE, Asm::RAX)
+          a.mov_store64(REG_VSP, 0, Asm::RAX)
+          a.add_imm(REG_VSP, 8)
+        when .local_get_local_get_i32_store?
+          addr_i = instr.a >> 16
+          val_i = instr.a & 0xFFFF_u32
+          if ra = local_reg(addr_i, regalloc)
+            a.mov_w(Asm::RAX, ra)
+          else
+            a.mov_load32(Asm::RAX, REG_LOCALS, addr_i.to_i32 * 8)
+          end
+          off = instr.b.to_u64!
+          if off != 0
+            a.mov_imm64(Asm::RCX, off)
+            a.add(Asm::RAX, Asm::RCX)
+          end
+          a.mov(Asm::RDX, Asm::RAX)
+          a.add_imm(Asm::RDX, 4)
+          a.mov_load64(Asm::RCX, REG_CTX, OFF_MEM_SIZE)
+          a.cmp(Asm::RDX, Asm::RCX)
+          trap_patches << {a.jcc_rel32(Cond::A, 0), TrapCode::OutOfBoundsMemory}
+          rv = local_reg(val_i, regalloc) || (a.mov_load32(Asm::RCX, REG_LOCALS, val_i.to_i32 * 8); Asm::RCX)
+          a.mov_store32_idx(REG_MEM_BASE, Asm::RAX, rv)
 
           # --- Control Flow + Cooperative Fiber Preemption ---
         when .jump?

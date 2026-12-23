@@ -145,13 +145,15 @@ module Awsm::Runtime
     I64Extend32S
 
     # Fused Super-Instructions (emitted by JIT::Optimizer for Tier::Optimized)
-    LocalIncI32           # locals[a] = locals[a] + b (i32)
-    LocalAddLocalI32      # locals[a >> 16] = locals[a >> 16] + locals[a & 0xFFFF] (i32)
-    BranchLocalGeU        # if u32(locals[a >> 16]) >= u32(locals[a & 0xFFFF]) -> jump b
-    BranchLocalGeUImm     # if u32(locals[a & 0xFFFF]) >= u32(a >> 16) -> jump b (small imm) or b=target
-    BranchLocalLtSImmZero # if !(i32(locals[a & 0xFFFF]) < i32(a >> 16)) -> jump b
-    LocalGetSubConstI32   # push i32(locals[a]) - i32(b)
-    LocalGetAddConstI32   # push i32(locals[a]) + i32(b)
+    LocalIncI32              # locals[a] = locals[a] + b (i32)
+    LocalAddLocalI32         # locals[a >> 16] = locals[a >> 16] + locals[a & 0xFFFF] (i32)
+    BranchLocalGeU           # if u32(locals[a >> 16]) >= u32(locals[a & 0xFFFF]) -> jump b
+    BranchLocalGeUImm        # if u32(locals[a & 0xFFFF]) >= u32(a >> 16) -> jump b (small imm) or b=target
+    BranchLocalLtSImmZero    # if !(i32(locals[a & 0xFFFF]) < i32(a >> 16)) -> jump b
+    LocalGetSubConstI32      # push i32(locals[a]) - i32(b)
+    LocalGetAddConstI32      # push i32(locals[a]) + i32(b)
+    LocalGetI32Load          # push i32.load(locals[a] + b) (zero vstack pop!)
+    LocalGetLocalGetI32Store # i32.store(locals[a >> 16] + b, locals[a & 0xFFFF]) (zero vstack!)
   end
 
   # Compact 16-byte flat instruction

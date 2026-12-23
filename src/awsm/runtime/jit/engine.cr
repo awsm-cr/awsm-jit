@@ -157,5 +157,55 @@ module Awsm::Runtime::JIT
         release_scratch(scratch, pooled)
       end
     end
+
+    # Zero-allocation typed fast path for `(i32, i32) -> i32` JIT calls (0 B/op!)
+    def self.run_i32(
+      jit_fn : CompiledJitFunction,
+      arg0 : Int32,
+      arg1 : Int32,
+      mem_base : Pointer(UInt8) = Pointer(UInt8).null,
+      mem_size : UInt64 = 0_u64,
+      max_call_depth : Int32 = 1024,
+      config : JitConfig = JitConfig.default,
+    ) : Int32
+      scratch, pooled = acquire_scratch
+      stack = scratch.stack
+      locals = scratch.locals
+      begin
+        locals[0] = arg0.unsafe_as(UInt32).to_u64
+        locals[1] = arg1.unsafe_as(UInt32).to_u64
+        i = 2
+        lc = jit_fn.local_count
+        while i < lc
+          locals[i] = 0_u64
+          i += 1
+        end
+        ctx = JitContext.new(
+          mem_base: mem_base,
+          mem_size: mem_size,
+          stack_ptr: stack,
+          locals_ptr: locals,
+          yield_fn: COOPERATIVE_YIELD_FN.pointer,
+          fuel: config.fuel_slice,
+          trap_code: 0,
+          call_depth: 0,
+          max_call_depth: max_call_depth
+        )
+        jit_fn.entry.call(pointerof(ctx))
+        if ctx.trap_code != 0
+          case TrapCode.new(ctx.trap_code)
+          when .unreachable?          then raise Error::Unreachable.new
+          when .division_by_zero?     then raise Error::DivisionByZero.new
+          when .integer_overflow?     then raise Error::IntegerOverflow.new("integer overflow")
+          when .out_of_bounds_memory? then raise Error::MemoryAccessOutOfBounds.new(0_u32, 4_u32, mem_size.to_u32)
+          when .call_stack_overflow?  then raise Error::CallStackLimitExceeded.new(max_call_depth.to_u32)
+          end
+        end
+        sp_end = (ctx.stack_ptr - stack).to_i32
+        (stack[sp_end - 1] & 0xFFFF_FFFF_u64).to_u32.unsafe_as(Int32)
+      ensure
+        release_scratch(scratch, pooled)
+      end
+    end
   end
 end

@@ -51,11 +51,12 @@ module Awsm::Runtime::JIT
       src = compiled.ops
       n = src.size
 
-      # Step 1: Collect all jump target PCs so we never fuse across a basic-block boundary!
-      targets = Set(Int32).new
+      # Step 1: Collect all jump target PCs in a flat Bool array (zero Hash/Set overhead!)
+      targets = Array(Bool).new(n + 1, false)
       src.each do |op|
         if op.op.jump? || op.op.jump_if? || op.op.jump_if_zero?
-          targets << op.a.to_i32
+          t = op.a.to_i32
+          targets[t] = true if t >= 0 && t <= n
         end
       end
 
@@ -67,7 +68,7 @@ module Awsm::Runtime::JIT
         old_to_new[i] = result.size
 
         # 4-op fusions (require i+1, i+2, i+3 NOT to be jump targets)
-        if i + 3 < n && !targets.includes?(i + 1) && !targets.includes?(i + 2) && !targets.includes?(i + 3)
+        if i + 3 < n && !targets[i + 1] && !targets[i + 2] && !targets[i + 3]
           o0 = src[i]; o1 = src[i + 1]; o2 = src[i + 2]; o3 = src[i + 3]
 
           # LocalGet(x); Const64(k); I32Add; LocalSet(x) -> LocalIncI32(x, k)
@@ -107,8 +108,17 @@ module Awsm::Runtime::JIT
         end
 
         # 3-op fusions & constant folding
-        if i + 2 < n && !targets.includes?(i + 1) && !targets.includes?(i + 2)
+        if i + 2 < n && !targets[i + 1] && !targets[i + 2]
           o0 = src[i]; o1 = src[i + 1]; o2 = src[i + 2]
+
+          # LocalGet(addr); LocalGet(val); I32Store(offset) -> LocalGetLocalGetI32Store
+          if o0.op.local_get? && o1.op.local_get? && o2.op.i32_store? &&
+             o0.a < 0xFFFF_u32 && o1.a < 0xFFFF_u32
+            result << FlatOp.new(FlatOpKind::LocalGetLocalGetI32Store, (o0.a << 16) | o1.a, o2.b)
+            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size
+            i += 3
+            next
+          end
 
           # Constant folding: Const64(a); Const64(b); binary_op -> Const64(folded)
           if o0.op.const64? && o1.op.const64?
@@ -149,9 +159,17 @@ module Awsm::Runtime::JIT
           end
         end
 
-        # 2-op algebraic identities: Const64(0); I32Add/Sub/Or/Xor -> Nop; Const64(1); I32Mul -> Nop
-        if i + 1 < n && !targets.includes?(i + 1)
+        # 2-op fusions & algebraic identities
+        if i + 1 < n && !targets[i + 1]
           o0 = src[i]; o1 = src[i + 1]
+
+          # LocalGet(addr); I32Load(offset) -> LocalGetI32Load
+          if o0.op.local_get? && o1.op.i32_load?
+            result << FlatOp.new(FlatOpKind::LocalGetI32Load, o0.a, o1.b)
+            old_to_new[i + 1] = result.size
+            i += 2
+            next
+          end
           if o0.op.const64? && o0.b == 0 && (o1.op.i32_add? || o1.op.i32_sub? || o1.op.i32_or? || o1.op.i32_xor? ||
              o1.op.i64_add? || o1.op.i64_sub? || o1.op.i64_or? || o1.op.i64_xor?)
             old_to_new[i + 1] = result.size
