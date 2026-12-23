@@ -3,15 +3,31 @@ require "./optimizer"
 require "./aarch64_compiler"
 require "./x86_64_compiler"
 
+# Native multi-tier WebAssembly JIT compiler, IR optimizer, and execution runtime.
+#
+# ```
+# if Awsm::Runtime::JIT::Engine.supported?
+#   jit_fn = Awsm::Runtime::JIT::Engine.compile(compiled_fn)
+# end
+# ```
 module Awsm::Runtime::JIT
   # Unified V8-style Multi-Tier JIT Engine.
   #
-  # Single runner architecture across AArch64 (macOS/Linux) and x86_64 (Linux/macOS):
+  # Provides a single compilation and execution interface across AArch64
+  # (macOS/Linux) and x86_64 (Linux/macOS):
   # - Compiles on first call at `config.initial_tier` (default `Tier::Baseline` for fast startup)
   # - Automatically re-optimizes hot functions to `Tier::Optimized` (IR constant folding +
   #   fused super-instructions + hardware register-allocated locals) once `call_count >= reopt_threshold`
   # - Enforces Wasm sandbox isolation (W^X memory, bounds-checked loads/stores, div0/overflow/stack checks)
   # - Cooperative Fiber preemption via fuel checks on loop back-edges and calls
+  #
+  # ```
+  # if Awsm::Runtime::JIT::Engine.supported?
+  #   if jit_fn = Awsm::Runtime::JIT::Engine.compile(compiled_fn, tier: Awsm::Runtime::JIT::Tier::Optimized)
+  #     results = Awsm::Runtime::JIT::Engine.run(jit_fn, [Awsm::Runtime::Value.i32(10)])
+  #   end
+  # end
+  # ```
   module Engine
     # Lock-free atomic-slot scratch buffer pool ({stack, locals}).
     # Acquires via a single Atomic(Bool)#compare_and_set (~3ns, zero Channel/select overhead)
@@ -21,6 +37,7 @@ module Awsm::Runtime::JIT
       getter locals : Pointer(UInt64)
       getter in_use : Atomic(Bool)
 
+      # Allocates scratch buffers for virtual operand stack and locals.
       def initialize(pooled : Bool = true)
         @stack = Pointer(UInt64).malloc(SCRATCH_SLOTS)
         @locals = Pointer(UInt64).malloc(SCRATCH_SLOTS)
@@ -51,10 +68,12 @@ module Awsm::Runtime::JIT
       slot.in_use.set(false, :release) if pooled
     end
 
+    # Returns `true` if a native JIT compiler backend is supported on the current host platform.
     def self.supported? : Bool
       AArch64Compiler.supported? || X86_64Compiler.supported?
     end
 
+    # Returns the target CPU architecture name for the current host (`"aarch64"`, `"x86_64"`, or `"unknown"`).
     def self.architecture : String
       {% if flag?(:aarch64) %}
         "aarch64"
@@ -65,6 +84,26 @@ module Awsm::Runtime::JIT
       {% end %}
     end
 
+    # Compiles a flat bytecode `CompiledFunction` to native machine code for the host architecture.
+    #
+    # Dispatches to `AArch64Compiler.compile` on AArch64 or `X86_64Compiler.compile` on x86_64.
+    #
+    # - `compiled`: The flat bytecode `CompiledFunction` to compile.
+    # - `self_func_idx`: Optional module-local function index enabling fast direct self-calls and self-tail-calls.
+    # - `tier`: Optimization tier (`Tier::Baseline` or `Tier::Optimized`). Defaults to `Tier::Baseline`.
+    # - `module_func_sigs`: Optional array of `{param_count, local_count}` per module function for direct cross-function JIT calls.
+    # - `gas_metering`: When `true`, emits native gas accounting and `TrapCode::GasExhausted` checks. Defaults to `false`.
+    # - `memory64`: When `true`, uses 64-bit linear memory addresses. Defaults to `false`.
+    #
+    # Returns a `CompiledJitFunction`, or `nil` if the host architecture is unsupported
+    # or the function contains an instruction not lowered by the JIT backend.
+    #
+    # ```
+    # jit_fn = Awsm::Runtime::JIT::Engine.compile(
+    #   compiled_fn,
+    #   tier: Awsm::Runtime::JIT::Tier::Optimized,
+    # )
+    # ```
     def self.compile(
       compiled : CompiledFunction,
       self_func_idx : UInt32? = nil,
@@ -83,8 +122,40 @@ module Awsm::Runtime::JIT
     end
 
     # Architecture-independent native JIT execution entry point.
-    # Invokes the compiled function (`X0 = JitContext*` on AArch64, `RDI = JitContext*` on x86_64)
-    # directly on the current Crystal Fiber stack with full sandbox, gas, & trap safety.
+    #
+    # Invokes `jit_fn` (`X0 = JitContext*` on AArch64, `RDI = JitContext*` on x86_64)
+    # directly on the current Crystal Fiber stack using a lock-free pooled scratch
+    # buffer for the virtual operand stack and locals frame.
+    #
+    # - `jit_fn`: The compiled native function to execute.
+    # - `args`: Input WebAssembly `Value` arguments matching the function's parameters.
+    # - `mem_base`: Base pointer to linear memory 0.
+    # - `mem_size`: Byte length of linear memory 0.
+    # - `max_call_depth`: Maximum call nesting depth before trapping. Defaults to `1024`.
+    # - `config`: `JitConfig` supplying the cooperative preemption `fuel_slice`.
+    # - `func_table`: Pointer to compiled JIT entry pointers for direct cross-function calls.
+    # - `func_table_size`: Number of entries in `func_table`.
+    # - `globals_ptr`: Pointer to contiguous unboxed `UInt64` globals storage.
+    # - `globals_count`: Number of entries in `globals_ptr`.
+    # - `gas_limit`: Maximum gas allowed before trapping. Defaults to `UInt64::MAX`.
+    # - `gas_used_out`: Optional pointer read for initial gas used and updated on return.
+    # - `helper_fn`: Trampoline callback pointer for `RuntimeHelper`, host calls, and `try_table`.
+    # - `helper_data`: Opaque user-data pointer passed to `helper_fn` via `JitContext`.
+    # - `initial_call_depth`: Starting call depth (for re-entrant JIT invocations). Defaults to `0`.
+    #
+    # Returns an `Array(Value)` containing the function's return values.
+    #
+    # Raises `Error::Unreachable`, `Error::DivisionByZero`, `Error::IntegerOverflow`,
+    # `Error::MemoryAccessOutOfBounds`, `Error::CallStackLimitExceeded`,
+    # `Error::GasExhausted`, or `Error::RuntimeError` if the JIT code records a trap.
+    #
+    # ```
+    # results = Awsm::Runtime::JIT::Engine.run(
+    #   jit_fn,
+    #   [Awsm::Runtime::Value.i32(3), Awsm::Runtime::Value.i32(4)],
+    # )
+    # results[0].as_i32 # => 7
+    # ```
     def self.run(
       jit_fn : CompiledJitFunction,
       args : Array(Value),
@@ -188,7 +259,31 @@ module Awsm::Runtime::JIT
       end
     end
 
-    # Zero-allocation typed fast path for `(i32, i32) -> i32` JIT calls (0 B/op!)
+    # Zero-allocation typed fast path for `(i32, i32) -> i32` JIT calls (0 B/op).
+    #
+    # Avoids boxing arguments into `Array(Value)` and allocating a result array,
+    # writing `arg0` and `arg1` directly into `locals[0]` and `locals[1]`.
+    #
+    # - `jit_fn`: Compiled native function with signature `(i32, i32) -> i32`.
+    # - `arg0`: First `Int32` parameter.
+    # - `arg1`: Second `Int32` parameter.
+    # - `mem_base`: Base pointer to linear memory 0.
+    # - `mem_size`: Byte length of linear memory 0.
+    # - `max_call_depth`: Maximum call nesting depth before trapping. Defaults to `1024`.
+    # - `config`: `JitConfig` supplying the cooperative preemption `fuel_slice`.
+    # - `func_table`: Pointer to compiled JIT entry pointers for direct cross-function calls.
+    # - `func_table_size`: Number of entries in `func_table`.
+    # - `globals_ptr`: Pointer to contiguous unboxed `UInt64` globals storage.
+    # - `globals_count`: Number of entries in `globals_ptr`.
+    #
+    # Returns the unboxed `Int32` result from the top of the virtual operand stack.
+    #
+    # Raises `Error::Unreachable`, `Error::DivisionByZero`, `Error::IntegerOverflow`,
+    # `Error::MemoryAccessOutOfBounds`, or `Error::CallStackLimitExceeded` on trap.
+    #
+    # ```
+    # sum = Awsm::Runtime::JIT::Engine.run_i32(add_jit_fn, 19, 23) # => 42
+    # ```
     def self.run_i32(
       jit_fn : CompiledJitFunction,
       arg0 : Int32,

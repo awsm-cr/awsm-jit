@@ -2,21 +2,35 @@ require "./context"
 require "awsm-asm"
 require "./optimizer"
 
+# Native multi-tier WebAssembly JIT compiler, IR optimizer, and execution runtime.
+#
+# ```
+# bytes = Awsm::Runtime::JIT::X86_64Compiler.emit_code(compiled_fn)
+# ```
 module Awsm::Runtime::JIT
   # Sandboxed, Fiber-cooperative x86_64 (AMD64) 2-Tier JIT Compiler for Linux & macOS x86_64.
   #
-  # Implements the System V AMD64 ABI with identical JitContext layout and sandbox guarantees
+  # Implements the System V AMD64 ABI with identical `JitContext` layout and sandbox guarantees
   # as the AArch64 backend:
   # - W^X executable memory (`mmap(RW)` -> `mprotect(RX)` on Linux, `MAP_JIT` on macOS)
   # - Explicit unsigned bounds checking on every linear memory load/store
-  # - Explicit division-by-zero & INT32_MIN/-1 overflow checks
+  # - Explicit division-by-zero & `INT32_MIN / -1` overflow checks
   # - Explicit call-depth protection (never overflows Fiber host stack)
   # - Cooperative Fiber preemption (`fuel` check on every loop back-edge and tail-call)
   # - 2-Tier compilation:
   #   - `Tier::Baseline`: fast 1-pass stack-machine lowering
   #   - `Tier::Optimized`: IR optimizer + fused super-instructions + hardware GPR (`R8..R11`)
   #     & SSE2 FP (`XMM2..XMM6`) local register allocation + typed TOS register caching (`RDI`/`XMM7`)
-  #     + direct cross-function JIT calls!
+  #     + direct cross-function JIT calls
+  #
+  # ```
+  # if Awsm::Runtime::JIT::X86_64Compiler.supported?
+  #   jit_fn = Awsm::Runtime::JIT::X86_64Compiler.compile(
+  #     compiled_fn,
+  #     tier: Awsm::Runtime::JIT::Tier::Optimized,
+  #   )
+  # end
+  # ```
   module X86_64Compiler
     alias Asm = X86_64Assembler
     alias Cond = X86_64Assembler::Cond
@@ -84,9 +98,11 @@ module Awsm::Runtime::JIT
     private class TosState
       property kind : TosKind = TosKind::None
 
+      # Creates a new top-of-stack register cache tracker backed by assembler `a`.
       def initialize(@a : Asm)
       end
 
+      # Spills any cached top-of-stack value to the virtual operand stack.
       @[AlwaysInline]
       def flush : Nil
         case @kind
@@ -101,6 +117,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Pushes a 64-bit GPR value onto the top-of-stack cache, flushing any prior cached value.
       @[AlwaysInline]
       def push_gpr(src : UInt8) : Nil
         flush
@@ -108,6 +125,7 @@ module Awsm::Runtime::JIT
         @kind = TosKind::Gpr
       end
 
+      # Pushes an XMM floating-point value onto the top-of-stack cache, flushing any prior cached value.
       @[AlwaysInline]
       def push_fpr(src : UInt8) : Nil
         flush
@@ -115,6 +133,7 @@ module Awsm::Runtime::JIT
         @kind = TosKind::Fpr
       end
 
+      # Pops the 64-bit top-of-stack value into GPR `dst`.
       @[AlwaysInline]
       def pop_gpr(dst : UInt8) : Nil
         case @kind
@@ -130,6 +149,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Pops the lower 32 bits of the top-of-stack value (zero-extended) into GPR `dst`.
       @[AlwaysInline]
       def pop_gpr32(dst : UInt8) : Nil
         case @kind
@@ -146,6 +166,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Pops the top-of-stack value into XMM register `dst`.
       @[AlwaysInline]
       def pop_fpr(dst : UInt8) : Nil
         case @kind
@@ -161,6 +182,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Copies the top-of-stack value into GPR `dst` without popping it.
       @[AlwaysInline]
       def peek_gpr(dst : UInt8) : Nil
         case @kind
@@ -173,6 +195,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Copies the top-of-stack value into XMM register `dst` without popping it.
       @[AlwaysInline]
       def peek_fpr(dst : UInt8) : Nil
         case @kind
@@ -185,6 +208,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Discards the top-of-stack value.
       @[AlwaysInline]
       def drop : Nil
         if @kind.none?
@@ -195,6 +219,7 @@ module Awsm::Runtime::JIT
       end
     end
 
+    # Returns `true` when compiled for x86_64 on Linux or macOS (`darwin`).
     def self.supported? : Bool
       {% if flag?(:x86_64) && (flag?(:linux) || flag?(:darwin)) %}
         true
@@ -203,7 +228,27 @@ module Awsm::Runtime::JIT
       {% end %}
     end
 
-    # Emit x86_64 machine code bytes (callable on ANY host architecture for cross-arch testing!).
+    # Emits raw x86_64 machine code bytes for `compiled`.
+    #
+    # Callable on any host architecture (including AArch64) to support cross-architecture
+    # code-generation testing without executing the emitted bytes.
+    #
+    # - `compiled`: Flat bytecode `CompiledFunction` to lower.
+    # - `self_func_idx`: Optional module-local function index for fast self-calls and self-tail-calls.
+    # - `tier`: Optimization tier (`Tier::Baseline` or `Tier::Optimized`). Defaults to `Tier::Baseline`.
+    # - `module_func_sigs`: Optional array of `{param_count, local_count}` per module function for direct cross-function JIT calls.
+    # - `gas_metering`: When `true`, emits inline gas accounting and `TrapCode::GasExhausted` checks. Defaults to `false`.
+    # - `memory64`: When `true`, enables 64-bit linear memory addressing. Defaults to `false`.
+    #
+    # Returns the encoded x86_64 machine code `Bytes`, or `nil` if `compiled.local_count > 256`
+    # or any instruction is not lowered by the x86_64 backend.
+    #
+    # ```
+    # bytes = Awsm::Runtime::JIT::X86_64Compiler.emit_code(
+    #   compiled_fn,
+    #   tier: Awsm::Runtime::JIT::Tier::Optimized,
+    # )
+    # ```
     def self.emit_code(
       compiled : CompiledFunction,
       self_func_idx : UInt32? = nil,
@@ -1543,6 +1588,23 @@ module Awsm::Runtime::JIT
       a.to_bytes
     end
 
+    # Compiles a `CompiledFunction` into native x86_64 machine code wrapped in a `CompiledJitFunction`.
+    #
+    # - `compiled`: Flat bytecode `CompiledFunction` to lower.
+    # - `self_func_idx`: Optional module-local function index for fast self-calls and self-tail-calls.
+    # - `tier`: Optimization tier (`Tier::Baseline` or `Tier::Optimized`). Defaults to `Tier::Baseline`.
+    # - `module_func_sigs`: Optional array of `{param_count, local_count}` per module function for direct cross-function JIT calls.
+    # - `gas_metering`: When `true`, emits inline gas accounting and `TrapCode::GasExhausted` checks. Defaults to `false`.
+    # - `memory64`: When `true`, enables 64-bit linear memory addressing. Defaults to `false`.
+    #
+    # Returns a `CompiledJitFunction`, or `nil` if the host is not x86_64 Linux/macOS,
+    # `compiled.local_count > 256`, or any instruction is not lowered by the JIT backend.
+    #
+    # ```
+    # if Awsm::Runtime::JIT::X86_64Compiler.supported?
+    #   jit_fn = Awsm::Runtime::JIT::X86_64Compiler.compile(compiled_fn)
+    # end
+    # ```
     def self.compile(
       compiled : CompiledFunction,
       self_func_idx : UInt32? = nil,

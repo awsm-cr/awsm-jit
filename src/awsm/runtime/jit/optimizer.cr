@@ -1,11 +1,38 @@
+# Native multi-tier WebAssembly JIT compiler, IR optimizer, and execution runtime.
+#
+# ```
+# config = Awsm::Runtime::JIT::JitConfig.always_optimized
+# optimized = Awsm::Runtime::JIT::Optimizer.optimize(compiled_fn)
+# ```
 module Awsm::Runtime::JIT
-  # Optimization tier (V8-style single-engine multi-tier JIT).
+  # Optimization tier for the V8-style single-engine multi-tier JIT.
+  #
+  # - `Baseline`: Fast single-pass compilation (Liftoff-style) for minimal startup latency.
+  # - `Optimized`: Runs `Optimizer.optimize` (constant folding, algebraic simplifications,
+  #   and fused super-instructions) plus hardware register allocation for locals (TurboFan-style).
+  #
+  # ```
+  # tier = Awsm::Runtime::JIT::Tier::Optimized
+  # tier.optimized? # => true
+  # ```
   enum Tier : UInt8
     Baseline  # Fast 1-pass compilation (Liftoff-style)
     Optimized # Peephole + constant folding + fused super-instructions + register-allocated locals (TurboFan-style)
   end
 
-  # Configuration for the unified JIT engine.
+  # Configuration for the unified multi-tier JIT engine.
+  #
+  # Controls which `Tier` is used on first compilation, how many invocations
+  # trigger automatic tier-up to `Tier::Optimized`, and how often JIT loops
+  # cooperatively yield to other Crystal Fibers.
+  #
+  # ```
+  # config = Awsm::Runtime::JIT::JitConfig.new(
+  #   initial_tier: Awsm::Runtime::JIT::Tier::Baseline,
+  #   reopt_threshold: 10_u32,
+  #   fuel_slice: 10_000_i64,
+  # )
+  # ```
   struct JitConfig
     # Initial compilation tier for first invocation (default: Baseline for fast startup)
     property initial_tier : Tier
@@ -14,6 +41,11 @@ module Awsm::Runtime::JIT
     # Cooperative Fiber preemption fuel slice (loop back-edges / calls before Fiber.yield)
     property fuel_slice : Int64
 
+    # Creates a new `JitConfig`.
+    #
+    # - `initial_tier`: Compilation tier used on first call. Defaults to `Tier::Baseline`.
+    # - `reopt_threshold`: Call count before tiering up to `Tier::Optimized` (`0` = always optimized). Defaults to `1_u32`.
+    # - `fuel_slice`: Loop back-edges / calls before invoking `Fiber.yield`. Defaults to `10_000_i64`.
     def initialize(
       @initial_tier : Tier = Tier::Baseline,
       @reopt_threshold : UInt32 = 1_u32,
@@ -21,32 +53,52 @@ module Awsm::Runtime::JIT
     )
     end
 
+    # Returns the default `JitConfig` (`Tier::Baseline`, `reopt_threshold: 1`, `fuel_slice: 10_000`).
     def self.default : JitConfig
       new
     end
 
+    # Returns a `JitConfig` that compiles every function immediately at `Tier::Optimized`.
     def self.always_optimized : JitConfig
       new(initial_tier: Tier::Optimized, reopt_threshold: 0_u32)
     end
 
+    # Returns a `JitConfig` that compiles only at `Tier::Baseline` and never tiers up.
     def self.baseline_only : JitConfig
       new(initial_tier: Tier::Baseline, reopt_threshold: UInt32::MAX)
     end
   end
 
-  # Architecture-independent bytecode IR optimizer for Tier::Optimized.
-  # Performs:
-  # 1. Constant folding (Const64 + Const64 + binary op -> Const64)
-  # 2. Algebraic identity elimination (add 0, sub 0, mul 1, or 0, xor 0)
-  # 3. Fused super-instructions (eliminates virtual stack push/pop roundtrips):
+  # Architecture-independent bytecode IR optimizer for `Tier::Optimized`.
+  #
+  # Performs a single linear peephole pass over a `CompiledFunction`'s `FlatOp`
+  # stream and remaps all branch, `br_table`, and `try_table` target PCs:
+  # 1. Constant folding (`Const64; Const64; binary_op` -> `Const64`)
+  # 2. Algebraic identity elimination (`+ 0`, `- 0`, `* 1`, `| 0`, `^ 0`)
+  # 3. Fused super-instructions eliminating virtual operand stack roundtrips:
   #    - `LocalGet(i); Const64(k); I32Add; LocalSet(i)` -> `LocalIncI32(i, k)`
   #    - `LocalGet(d); LocalGet(s); I32Add; LocalSet(d)` -> `LocalAddLocalI32(d, s)`
   #    - `LocalGet(a); LocalGet(b); I32GeU; JumpIf(t)` -> `BranchLocalGeU(a, b, t)`
   #    - `LocalGet(a); Const64(k); I32LtS; JumpIfZero(t)` -> `BranchLocalLtSImmZero(a, k, t)`
   #    - `LocalGet(i); Const64(k); I32Sub` -> `LocalGetSubConstI32(i, k)`
   #    - `LocalGet(i); Const64(k); I32Add` -> `LocalGetAddConstI32(i, k)`
-  # Safely preserves all branch target PCs (never fuses across a jump target boundary!).
+  #
+  # Never fuses across a jump target boundary, preserving exact control-flow semantics.
+  #
+  # ```
+  # optimized = Awsm::Runtime::JIT::Optimizer.optimize(compiled_fn)
+  # ```
   module Optimizer
+    # Runs peephole optimization, constant folding, and super-instruction fusion on `compiled`.
+    #
+    # - `compiled`: The input `CompiledFunction` produced by `BytecodeCompiler.compile`.
+    #
+    # Returns a new `CompiledFunction` with optimized `FlatOp` instructions and
+    # remapped branch targets, or returns `compiled` unchanged if no optimizations applied.
+    #
+    # ```
+    # opt_fn = Awsm::Runtime::JIT::Optimizer.optimize(compiled_fn)
+    # ```
     def self.optimize(compiled : CompiledFunction) : CompiledFunction
       src = compiled.ops
       n = src.size

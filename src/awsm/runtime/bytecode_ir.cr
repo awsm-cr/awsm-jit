@@ -1,8 +1,21 @@
+# WebAssembly runtime execution, flat bytecode IR, and JIT compilation namespace.
+#
+# ```
+# compiled = Awsm::Runtime::BytecodeCompiler.compile(func_type, ast_func, locals)
+# ```
 module Awsm::Runtime
   # Flat bytecode opcodes for the high-performance unboxed-stack Wasm VM.
-  # Every instruction is a compact 16-byte value struct with pre-resolved
-  # branch targets, eliminating AST virtual dispatch, ControlFrame allocations,
-  # and boxed Value tagging in hot loops and recursive calls.
+  #
+  # Every instruction is encoded in a compact 16-byte `FlatOp` value struct with
+  # pre-resolved branch targets, eliminating AST virtual dispatch, `ControlFrame`
+  # allocations, and boxed `Value` tagging in hot loops and recursive calls.
+  # Includes both core WebAssembly operations and fused super-instructions emitted
+  # by `JIT::Optimizer` for `JIT::Tier::Optimized`.
+  #
+  # ```
+  # op = Awsm::Runtime::FlatOp.new(Awsm::Runtime::FlatOpKind::I32Add)
+  # op.op.i32_add? # => true
+  # ```
   enum FlatOpKind : UInt8
     Nop
     Unreachable
@@ -180,27 +193,74 @@ module Awsm::Runtime
     F64AddLocal              # tos = f64(tos) + f64(locals[a])
   end
 
-  # Compact 16-byte flat instruction
+  # Compact 16-byte flat bytecode instruction.
+  #
+  # Combines a `FlatOpKind` opcode with a 32-bit operand `a` (such as a local
+  # index, branch target PC, or packed pair of local indices) and a 64-bit
+  # immediate/offset operand `b`.
+  #
+  # ```
+  # const_op = Awsm::Runtime::FlatOp.new(Awsm::Runtime::FlatOpKind::Const64, 0_u32, 42_i64)
+  # add_op = Awsm::Runtime::FlatOp.new(Awsm::Runtime::FlatOpKind::I32Add)
+  # ```
   struct FlatOp
     property op : FlatOpKind
     property a : UInt32
     property b : Int64
 
+    # Creates a new flat bytecode instruction.
+    #
+    # - `op`: The instruction opcode (`FlatOpKind`).
+    # - `a`: Primary 32-bit operand (local/global/function/table index or jump PC). Defaults to `0_u32`.
+    # - `b`: Secondary 64-bit operand (constant payload, memory offset, or jump PC). Defaults to `0_i64`.
     def initialize(@op : FlatOpKind, @a : UInt32 = 0_u32, @b : Int64 = 0_i64)
     end
   end
 
-  # Catch clause entry for a TryTable in flat bytecode
+  # Catch clause entry for a `try_table` instruction in flat bytecode.
+  #
+  # Encodes the catch clause kind (`0` = `catch`, `1` = `catch_ref`,
+  # `2` = `catch_all`, `3` = `catch_all_ref`), the target exception tag index,
+  # and the pre-resolved landing-pad bytecode PC.
+  #
+  # ```
+  # entry = Awsm::Runtime::TryCatchEntry.new(kind: 0_u8, tag_idx: 0_u32, target_pc: 12)
+  # entry.target_pc # => 12
+  # ```
   struct TryCatchEntry
     getter kind : UInt8 # 0=catch, 1=catch_ref, 2=catch_all, 3=catch_all_ref
     getter tag_idx : UInt32
     property target_pc : Int32
 
+    # Creates a new `try_table` catch clause entry.
+    #
+    # - `kind`: Catch clause kind (`0` = `catch`, `1` = `catch_ref`, `2` = `catch_all`, `3` = `catch_all_ref`).
+    # - `tag_idx`: Exception tag index in the module (unused for `catch_all` / `catch_all_ref`).
+    # - `target_pc`: Bytecode PC of the catch landing pad. Defaults to `0`.
     def initialize(@kind : UInt8, @tag_idx : UInt32, @target_pc : Int32 = 0)
     end
   end
 
-  # Compiled flat bytecode for a single WasmFunction
+  # Compiled flat bytecode representation for a single WebAssembly function.
+  #
+  # Stores the flat `Slice(FlatOp)` instruction stream along with function
+  # signature metadata (`param_count`, `local_count`, `result_count`,
+  # `result_types`, `local_types`) and side tables for `br_table` targets,
+  # `RuntimeHelper` AST fallbacks, and `try_table` catch clauses.
+  #
+  # ```
+  # ops = Slice[
+  #   Awsm::Runtime::FlatOp.new(Awsm::Runtime::FlatOpKind::LocalGet, 0_u32),
+  #   Awsm::Runtime::FlatOp.new(Awsm::Runtime::FlatOpKind::Return),
+  # ]
+  # fn = Awsm::Runtime::CompiledFunction.new(
+  #   ops: ops,
+  #   param_count: 1,
+  #   local_count: 1,
+  #   result_count: 1,
+  #   result_types: [Awsm::Types::ValueType::I32],
+  # )
+  # ```
   class CompiledFunction
     getter ops : Slice(FlatOp)
     getter param_count : Int32
@@ -212,6 +272,17 @@ module Awsm::Runtime
     getter helper_ops : Array(AST::Instruction)
     getter try_tables : Array(Array(TryCatchEntry))
 
+    # Creates a new `CompiledFunction`.
+    #
+    # - `ops`: Contiguous slice of flat bytecode instructions.
+    # - `param_count`: Number of function parameters.
+    # - `local_count`: Total number of locals (parameters plus declared locals).
+    # - `result_count`: Number of return values.
+    # - `result_types`: WebAssembly value types of the function's results.
+    # - `local_types`: WebAssembly value types of all locals (used by JIT register allocation).
+    # - `br_tables`: Pre-resolved jump target PCs for each `br_table` instruction.
+    # - `helper_ops`: AST instructions lowered via `FlatOpKind::RuntimeHelper` trampolines.
+    # - `try_tables`: Catch clause tables for each `try_table` instruction.
     def initialize(@ops : Slice(FlatOp), @param_count : Int32, @local_count : Int32,
                    @result_count : Int32, @result_types : Array(Types::ValueType),
                    @local_types : Array(Types::ValueType) = [] of Types::ValueType,
@@ -221,9 +292,19 @@ module Awsm::Runtime
     end
   end
 
-  # Compiles an AST::Function into a flat Slice(FlatOp) with pre-resolved jump targets.
-  # Returns nil if the function uses features that should run on the full AST executor
-  # (e.g., SIMD, WasmGC, Exception Handling, tables, multi-memory, br_table, multi-value blocks).
+  # Compiles an `AST::Function` into a flat `CompiledFunction` with pre-resolved jump targets.
+  #
+  # Lowers structured WebAssembly control flow (`block`, `loop`, `if`, `br`,
+  # `br_if`, `br_table`, `try_table`) into linear `FlatOp` instructions with
+  # integer PC targets. Advanced or rare instructions (SIMD, WasmGC, bulk memory,
+  # multi-memory, indirect calls, exception throws) are lowered to
+  # `FlatOpKind::RuntimeHelper` trampolines stored in `CompiledFunction#helper_ops`.
+  #
+  # ```
+  # if compiled = Awsm::Runtime::BytecodeCompiler.compile(func_type, ast_func, locals)
+  #   puts "Compiled #{compiled.ops.size} flat ops"
+  # end
+  # ```
   module BytecodeCompiler
     private struct LabelInfo
       property is_loop : Bool
@@ -232,6 +313,7 @@ module Awsm::Runtime
       property br_table_patches : Array({Int32, Int32}) # {table_idx, entry_idx}
       property try_patches : Array({Int32, Int32})      # {try_idx, clause_idx}
 
+      # Creates a new control-flow label tracking entry for backpatching.
       def initialize(@is_loop : Bool, @target_pc : Int32 = -1)
         @patch_indices = [] of Int32
         @br_table_patches = [] of {Int32, Int32}
@@ -239,6 +321,18 @@ module Awsm::Runtime
       end
     end
 
+    # Compiles a WebAssembly `AST::Function` into a `CompiledFunction`.
+    #
+    # - `type`: The function's signature (`Types::FuncType`) providing parameter and result types.
+    # - `code`: The parsed `AST::Function` body to lower.
+    # - `locals`: Full list of local `Types::ValueType` entries (parameters followed by declared locals).
+    #
+    # Returns the `CompiledFunction` on success, or `nil` if an instruction cannot
+    # be lowered into flat bytecode (allowing the caller to fall back to the AST executor).
+    #
+    # ```
+    # compiled = Awsm::Runtime::BytecodeCompiler.compile(func_type, ast_func, local_types)
+    # ```
     def self.compile(type : Types::FuncType, code : AST::Function, locals : Array(Types::ValueType)) : CompiledFunction?
       ops = [] of FlatOp
       br_tables = [] of Array(Int32)

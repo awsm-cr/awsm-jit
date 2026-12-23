@@ -2,18 +2,34 @@ require "./context"
 require "./optimizer"
 require "awsm-asm"
 
+# Native multi-tier WebAssembly JIT compiler, IR optimizer, and execution runtime.
+#
+# ```
+# if Awsm::Runtime::JIT::AArch64Compiler.supported?
+#   jit_fn = Awsm::Runtime::JIT::AArch64Compiler.compile(compiled_fn)
+# end
+# ```
 module Awsm::Runtime::JIT
   # Sandboxed, Fiber-cooperative AArch64 (ARM64) Multi-Tier JIT Compiler.
   #
   # Compiles Tier 1 `CompiledFunction` flat bytecode directly to native ARM64 machine code:
   # - W^X executable memory (`MAP_JIT` + `pthread_jit_write_protect_np` on macOS, `mprotect` on Linux)
   # - Explicit unsigned bounds checking on every linear memory load/store
-  # - Explicit division-by-zero & INT_MIN/-1 overflow checks
+  # - Explicit division-by-zero & `INT_MIN / -1` overflow checks
   # - Explicit call-depth protection (never overflows Fiber host stack)
   # - Cooperative Fiber preemption (`fuel` check on every loop back-edge and tail-call)
   # - Zero signal handlers, zero `setjmp`/`longjmp`: traps return cleanly to Crystal
-  # - Tier::Optimized: 12 GPR locals (X27,X28,X6..X15) + 8 native FP locals (D8..D15) +
-  #   typed Top-of-Stack register caching (X5 / D2) + direct cross-function JIT calls!
+  # - `Tier::Optimized`: 12 GPR locals (`X27`, `X28`, `X6..X15`) + 8 native FP locals (`D8..D15`) +
+  #   typed Top-of-Stack register caching (`X5` / `D2`) + direct cross-function JIT calls
+  #
+  # ```
+  # if Awsm::Runtime::JIT::AArch64Compiler.supported?
+  #   jit_fn = Awsm::Runtime::JIT::AArch64Compiler.compile(
+  #     compiled_fn,
+  #     tier: Awsm::Runtime::JIT::Tier::Optimized,
+  #   )
+  # end
+  # ```
   module AArch64Compiler
     alias Asm = AArch64Assembler
     alias Cond = AArch64Assembler::Cond
@@ -92,9 +108,11 @@ module Awsm::Runtime::JIT
     private class TosState
       property kind : TosKind = TosKind::None
 
+      # Creates a new top-of-stack register cache tracker backed by assembler `a`.
       def initialize(@a : Asm)
       end
 
+      # Spills any cached top-of-stack value to the virtual operand stack.
       @[AlwaysInline]
       def flush : Nil
         case @kind
@@ -107,6 +125,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Pushes a GPR value onto the top-of-stack cache, flushing any prior cached value.
       @[AlwaysInline]
       def push_gpr(src : UInt32) : Nil
         flush
@@ -114,6 +133,7 @@ module Awsm::Runtime::JIT
         @kind = TosKind::Gpr
       end
 
+      # Pushes an FPR value onto the top-of-stack cache, flushing any prior cached value.
       @[AlwaysInline]
       def push_fpr(src : UInt32) : Nil
         flush
@@ -121,6 +141,7 @@ module Awsm::Runtime::JIT
         @kind = TosKind::Fpr
       end
 
+      # Pops the top-of-stack value into GPR `dst`.
       @[AlwaysInline]
       def pop_gpr(dst : UInt32) : Nil
         case @kind
@@ -135,6 +156,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Pops the top-of-stack value into FPR `dst`.
       @[AlwaysInline]
       def pop_fpr(dst : UInt32) : Nil
         case @kind
@@ -149,6 +171,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Copies the top-of-stack value into GPR `dst` without popping it.
       @[AlwaysInline]
       def peek_gpr(dst : UInt32) : Nil
         case @kind
@@ -162,6 +185,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Copies the top-of-stack value into FPR `dst` without popping it.
       @[AlwaysInline]
       def peek_fpr(dst : UInt32) : Nil
         case @kind
@@ -175,6 +199,7 @@ module Awsm::Runtime::JIT
         end
       end
 
+      # Discards the top-of-stack value.
       @[AlwaysInline]
       def drop : Nil
         if @kind.none?
@@ -185,6 +210,7 @@ module Awsm::Runtime::JIT
       end
     end
 
+    # Returns `true` when compiled for AArch64 on macOS (`darwin`) or Linux.
     def self.supported? : Bool
       {% if flag?(:aarch64) && (flag?(:darwin) || flag?(:linux)) %}
         true
@@ -193,10 +219,24 @@ module Awsm::Runtime::JIT
       {% end %}
     end
 
-    # Compile a `CompiledFunction` to native AArch64 machine code.
-    # `self_func_idx` is this function's module-local index (for fast self-calls & tail calls).
-    # `module_func_sigs` maps module func_idx -> {param_count, local_count} for cross-function JIT calls.
-    # Returns nil if any instruction is not yet lowered by the JIT (falls back cleanly to FlatVM).
+    # Compiles a `CompiledFunction` into native AArch64 machine code wrapped in a `CompiledJitFunction`.
+    #
+    # - `compiled`: Flat bytecode `CompiledFunction` to lower.
+    # - `self_func_idx`: Optional module-local function index for fast self-calls and self-tail-calls.
+    # - `tier`: Optimization tier (`Tier::Baseline` or `Tier::Optimized`). Defaults to `Tier::Baseline`.
+    # - `module_func_sigs`: Optional array of `{param_count, local_count}` per module function for direct cross-function JIT calls.
+    # - `gas_metering`: When `true`, emits inline gas accounting and `TrapCode::GasExhausted` checks. Defaults to `false`.
+    # - `memory64`: When `true`, enables 64-bit linear memory addressing. Defaults to `false`.
+    #
+    # Returns a `CompiledJitFunction`, or `nil` if the host is not supported, `compiled.local_count > 256`,
+    # or any instruction is not lowered by the JIT backend (allowing clean fallback to FlatVM).
+    #
+    # ```
+    # jit_fn = Awsm::Runtime::JIT::AArch64Compiler.compile(
+    #   compiled_fn,
+    #   tier: Awsm::Runtime::JIT::Tier::Optimized,
+    # )
+    # ```
     def self.compile(
       compiled : CompiledFunction,
       self_func_idx : UInt32? = nil,

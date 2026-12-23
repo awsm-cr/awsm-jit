@@ -10,16 +10,20 @@ V8-style **2-tier sandboxed, Fiber-cooperative WebAssembly JIT compiler** in pur
 
 - **Host-Architecture-Agnostic Engine (`Awsm::Runtime::JIT::Engine`)**:
   - Automatically dispatches compilation to `AArch64Compiler` on `aarch64` or `X86_64Compiler` on `x86_64`
-  - Shared 64-byte C-ABI `JitContext` layout (`X0` on AArch64, `RDI` on x86_64) invoked directly on the active Crystal Fiber stack
+  - Shared 128-byte C-ABI `JitContext` layout (`X0` on AArch64, `RDI` on x86_64) invoked directly on the active Crystal Fiber stack
+  - Lock-free 32-slot `Atomic(Bool)` scratch pool (zero per-call heap allocation on hot paths)
 - **2-Tier Compilation (`Tier::Baseline` → `Tier::Optimized`)**:
-  - **`Tier::Baseline`**: Fast single-pass native lowering for low startup latency
-  - **`Tier::Optimized`**: Runs `JIT::Optimizer` (constant folding, algebraic identity elimination, fused loop/branch super-instructions like `LocalIncI32`, `LocalAddLocalI32`, `BranchLocalGeU`) + **hardware register allocation** for hot locals `0..3` (`X27/X28/X14/X15` on AArch64; `R8..R11` on x86_64)
-- **Strict Sandbox Guarantees**:
+  - **`Tier::Baseline`**: Fast single-pass native lowering on call 1 for low startup latency
+  - **`Tier::Optimized`**: Runs `JIT::Optimizer` (constant folding, algebraic identity elimination, fused loop/branch/memory/arithmetic super-instructions) + **native GPR & FP hardware register allocation** (12 GPRs `X27, X28, X6..X15` + 8 callee-saved FP regs `D8..D15` on AArch64; 4 GPRs `R8..R11` + 5 SSE2 FP regs `XMM2..XMM6` on x86_64) + **typed Top-of-Stack (TOS) register caching** (`X5`/`D2` on AArch64; `RDI`/`XMM7` on x86_64)
+- **Full WebAssembly 1.0 / 2.0 / 3.0 Coverage**:
+  - Native lowering for `i32`/`i64`/`f32`/`f64` math & NaN-exact comparisons, all 8/16/32/64-bit loads & stores, `memory64`, `global.get`/`global.set`, `memory.size`, `br_table`, direct self-recursion, direct cross-function calls (`JitContext#func_table`), O(1) self-tail-calls, and `try_table`/`throw` catch landing pads
+  - Generic `RuntimeHelper` trampoline (`JitContext#helper_fn`) for host imports, `memory.grow/copy/fill`, `call_indirect`, `call_ref`, WasmGC, and SIMD `v128`
+- **Strict Sandbox Guarantees & Optional Native Gas Metering**:
   - W^X executable memory (`ExecutableBuffer`)
   - Explicit unsigned bounds check on every linear memory load/store
   - Explicit division-by-zero & `INT_MIN / -1` overflow checks
   - Explicit call-depth protection (never overflows the Fiber host stack)
-  - Direct self-tail-calls (`return_call`) execute in O(1) stack space
+  - Optional **native JIT gas metering** (`gas_metering: true`) — emits zero instructions when disabled, and enforces exact instruction limits (`TrapCode::GasExhausted`) when enabled
   - Traps write a `TrapCode` into `JitContext` and return cleanly to Crystal, where they are raised as typed `Awsm::Error` exceptions
 - **Cooperative Fiber Preemption**:
   - Fuel counter decremented on loop back-edges, recursive calls, and tail calls; when fuel reaches `0`, native code invokes `COOPERATIVE_YIELD_FN` (`Fiber.yield`) with dynamic 16-byte stack alignment so CPU-bound Wasm loops never starve sibling Crystal Fibers
