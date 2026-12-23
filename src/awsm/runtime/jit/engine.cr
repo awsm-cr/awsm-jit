@@ -13,38 +13,42 @@ module Awsm::Runtime::JIT
   # - Enforces Wasm sandbox isolation (W^X memory, bounds-checked loads/stores, div0/overflow/stack checks)
   # - Cooperative Fiber preemption via fuel checks on loop back-edges and calls
   module Engine
-    # Reusable per-call scratch memory ({stack, locals}) pooled in a bounded Channel.
-    # Eliminates 256 KiB of GC heap allocations on every JIT::Engine.run invocation
-    # while remaining 100% Fiber-safe and -Dmt multi-thread-safe without any Mutex.
-    private struct JitScratch
+    # Lock-free atomic-slot scratch buffer pool ({stack, locals}).
+    # Acquires via a single Atomic(Bool)#compare_and_set (~3ns, zero Channel/select overhead)
+    # and falls back to malloc only if >32 fibers are concurrently executing JIT code.
+    private class JitScratch
       getter stack : Pointer(UInt64)
       getter locals : Pointer(UInt64)
+      getter in_use : Atomic(Bool)
 
-      def initialize(@stack : Pointer(UInt64), @locals : Pointer(UInt64))
+      def initialize(pooled : Bool = true)
+        @stack = Pointer(UInt64).malloc(SCRATCH_SLOTS)
+        @locals = Pointer(UInt64).malloc(SCRATCH_SLOTS)
+        @in_use = Atomic(Bool).new(!pooled)
       end
     end
 
     SCRATCH_SLOTS = 16_384
-    @@scratch_pool = Channel(JitScratch).new(64)
+    POOL_SIZE     =     32
+    EMPTY_RESULTS = [] of Value
+    @@scratch_pool : Array(JitScratch) = Array(JitScratch).new(POOL_SIZE) { JitScratch.new(pooled: true) }
 
-    private def self.acquire_scratch : JitScratch
-      select
-      when buf = @@scratch_pool.receive
-        buf
-      else
-        JitScratch.new(
-          Pointer(UInt64).malloc(SCRATCH_SLOTS),
-          Pointer(UInt64).malloc(SCRATCH_SLOTS)
-        )
+    @[AlwaysInline]
+    private def self.acquire_scratch : {JitScratch, Bool}
+      i = 0
+      while i < POOL_SIZE
+        slot = @@scratch_pool.unsafe_fetch(i)
+        if slot.in_use.compare_and_set(false, true)
+          return {slot, true}
+        end
+        i += 1
       end
+      {JitScratch.new(pooled: false), false}
     end
 
-    private def self.release_scratch(buf : JitScratch) : Nil
-      select
-      when @@scratch_pool.send(buf)
-      else
-        # Pool full; let GC reclaim
-      end
+    @[AlwaysInline]
+    private def self.release_scratch(slot : JitScratch, pooled : Bool) : Nil
+      slot.in_use.set(false, :release) if pooled
     end
 
     def self.supported? : Bool
@@ -82,7 +86,7 @@ module Awsm::Runtime::JIT
       max_call_depth : Int32 = 1024,
       config : JitConfig = JitConfig.default,
     ) : Array(Value)
-      scratch = acquire_scratch
+      scratch, pooled = acquire_scratch
       stack = scratch.stack
       locals = scratch.locals
 
@@ -114,37 +118,43 @@ module Awsm::Runtime::JIT
         jit_fn.entry.call(pointerof(ctx))
 
         # Map trap codes cleanly back into typed Awsm::Error exceptions (no signals/longjmp!)
-        case TrapCode.new(ctx.trap_code)
-        when .none?
-          # Success
-        when .unreachable?
-          raise Error::Unreachable.new
-        when .division_by_zero?
-          raise Error::DivisionByZero.new
-        when .integer_overflow?
-          raise Error::IntegerOverflow.new("integer overflow")
-        when .out_of_bounds_memory?
-          raise Error::MemoryAccessOutOfBounds.new(0_u32, 4_u32, mem_size.to_u32)
-        when .call_stack_overflow?
-          raise Error::CallStackLimitExceeded.new(max_call_depth.to_u32)
+        if ctx.trap_code != 0
+          case TrapCode.new(ctx.trap_code)
+          when .unreachable?
+            raise Error::Unreachable.new
+          when .division_by_zero?
+            raise Error::DivisionByZero.new
+          when .integer_overflow?
+            raise Error::IntegerOverflow.new("integer overflow")
+          when .out_of_bounds_memory?
+            raise Error::MemoryAccessOutOfBounds.new(0_u32, 4_u32, mem_size.to_u32)
+          when .call_stack_overflow?
+            raise Error::CallStackLimitExceeded.new(max_call_depth.to_u32)
+          end
         end
 
-        results = Array(Value).new(jit_fn.result_count)
+        res_count = jit_fn.result_count
+        return EMPTY_RESULTS if res_count == 0
+
+        results = Array(Value).new(res_count)
         sp_end = (ctx.stack_ptr - stack).to_i32
-        base_res = sp_end - jit_fn.result_count
-        jit_fn.result_count.times do |i|
+        base_res = sp_end - res_count
+        res_types = jit_fn.result_types
+        i = 0
+        while i < res_count
           raw = stack[base_res + i]
-          results << case jit_fn.result_types[i]
+          results << case res_types.unsafe_fetch(i)
           when .i32? then Value.i32((raw & 0xFFFF_FFFF_u64).to_u32.unsafe_as(Int32))
           when .i64? then Value.i64(raw.unsafe_as(Int64))
           when .f32? then Value.f32((raw & 0xFFFF_FFFF_u64).to_u32.unsafe_as(Float32))
           when .f64? then Value.f64(raw.unsafe_as(Float64))
           else            Value.i32(0)
           end
+          i += 1
         end
         results
       ensure
-        release_scratch(scratch)
+        release_scratch(scratch, pooled)
       end
     end
   end
