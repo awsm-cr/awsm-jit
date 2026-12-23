@@ -1,0 +1,72 @@
+require "awsm-asm"
+
+module Awsm::Runtime::JIT
+  # Trap codes written by JIT-compiled code (AArch64 or x86_64) into JitContext#trap_code.
+  # Eliminates signal handlers and setjmp/longjmp for 100% Fiber safety across all architectures.
+  enum TrapCode : Int32
+    None              = 0
+    Unreachable       = 1
+    DivisionByZero    = 2
+    IntegerOverflow   = 3
+    OutOfBoundsMemory = 4
+    CallStackOverflow = 5
+  end
+
+  # Architecture-independent C-ABI context struct passed as the 1st argument
+  # (`X0` on AArch64, `RDI` on System V AMD64 x86_64) to JIT-compiled functions.
+  # Field offsets are fixed and referenced directly by emitted machine code.
+  struct JitContext
+    property mem_base : Pointer(UInt8)    # offset 0
+    property mem_size : UInt64            # offset 8
+    property stack_ptr : Pointer(UInt64)  # offset 16
+    property locals_ptr : Pointer(UInt64) # offset 24
+    property yield_fn : Pointer(Void)     # offset 32
+    property fuel : Int64                 # offset 40
+    property trap_code : Int32            # offset 48
+    property call_depth : Int32           # offset 52
+    property max_call_depth : Int32       # offset 56
+    property _pad : Int32 = 0             # offset 60 (64-byte aligned)
+
+    def initialize(
+      @mem_base : Pointer(UInt8),
+      @mem_size : UInt64,
+      @stack_ptr : Pointer(UInt64),
+      @locals_ptr : Pointer(UInt64),
+      @yield_fn : Pointer(Void),
+      @fuel : Int64 = 10_000_i64,
+      @trap_code : Int32 = 0,
+      @call_depth : Int32 = 0,
+      @max_call_depth : Int32 = 1024,
+    )
+    end
+  end
+
+  # Cooperative Fiber preemption trampoline invoked by JIT code (AArch64 or x86_64)
+  # when `fuel <= 0`. Yields the current Crystal Fiber so CPU-bound Wasm loops
+  # never starve sibling Fibers.
+  COOPERATIVE_YIELD_FN = ->(ctx : Pointer(JitContext)) : Nil {
+    Fiber.yield
+    ctx.value.fuel = 10_000_i64
+    nil
+  }
+
+  # Holds a compiled native function (AArch64 or x86_64) + its W^X executable buffer.
+  class CompiledJitFunction
+    getter buffer : ExecutableBuffer
+    getter entry : Proc(Pointer(JitContext), Nil)
+    getter param_count : Int32
+    getter local_count : Int32
+    getter result_count : Int32
+    getter result_types : Array(Types::ValueType)
+
+    def initialize(
+      @buffer : ExecutableBuffer,
+      @param_count : Int32,
+      @local_count : Int32,
+      @result_count : Int32,
+      @result_types : Array(Types::ValueType),
+    )
+      @entry = Proc(Pointer(JitContext), Nil).new(@buffer.ptr, Pointer(Void).null)
+    end
+  end
+end

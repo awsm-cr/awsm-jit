@@ -1,0 +1,193 @@
+module Awsm::Runtime::JIT
+  # Optimization tier (V8-style single-engine multi-tier JIT).
+  enum Tier : UInt8
+    Baseline  # Fast 1-pass compilation (Liftoff-style)
+    Optimized # Peephole + constant folding + fused super-instructions + register-allocated locals (TurboFan-style)
+  end
+
+  # Configuration for the unified JIT engine.
+  struct JitConfig
+    # Initial compilation tier for first invocation (default: Baseline for fast startup)
+    property initial_tier : Tier
+    # Number of calls before automatically re-optimizing to Tier::Optimized (0 = always Optimized)
+    property reopt_threshold : UInt32
+    # Cooperative Fiber preemption fuel slice (loop back-edges / calls before Fiber.yield)
+    property fuel_slice : Int64
+
+    def initialize(
+      @initial_tier : Tier = Tier::Baseline,
+      @reopt_threshold : UInt32 = 1_u32,
+      @fuel_slice : Int64 = 10_000_i64,
+    )
+    end
+
+    def self.default : JitConfig
+      new
+    end
+
+    def self.always_optimized : JitConfig
+      new(initial_tier: Tier::Optimized, reopt_threshold: 0_u32)
+    end
+
+    def self.baseline_only : JitConfig
+      new(initial_tier: Tier::Baseline, reopt_threshold: UInt32::MAX)
+    end
+  end
+
+  # Architecture-independent bytecode IR optimizer for Tier::Optimized.
+  # Performs:
+  # 1. Constant folding (Const64 + Const64 + binary op -> Const64)
+  # 2. Algebraic identity elimination (add 0, sub 0, mul 1, or 0, xor 0)
+  # 3. Fused super-instructions (eliminates virtual stack push/pop roundtrips):
+  #    - `LocalGet(i); Const64(k); I32Add; LocalSet(i)` -> `LocalIncI32(i, k)`
+  #    - `LocalGet(d); LocalGet(s); I32Add; LocalSet(d)` -> `LocalAddLocalI32(d, s)`
+  #    - `LocalGet(a); LocalGet(b); I32GeU; JumpIf(t)` -> `BranchLocalGeU(a, b, t)`
+  #    - `LocalGet(a); Const64(k); I32LtS; JumpIfZero(t)` -> `BranchLocalLtSImmZero(a, k, t)`
+  #    - `LocalGet(i); Const64(k); I32Sub` -> `LocalGetSubConstI32(i, k)`
+  #    - `LocalGet(i); Const64(k); I32Add` -> `LocalGetAddConstI32(i, k)`
+  # Safely preserves all branch target PCs (never fuses across a jump target boundary!).
+  module Optimizer
+    def self.optimize(compiled : CompiledFunction) : CompiledFunction
+      src = compiled.ops
+      n = src.size
+
+      # Step 1: Collect all jump target PCs so we never fuse across a basic-block boundary!
+      targets = Set(Int32).new
+      src.each do |op|
+        if op.op.jump? || op.op.jump_if? || op.op.jump_if_zero?
+          targets << op.a.to_i32
+        end
+      end
+
+      result = Array(FlatOp).new(n)
+      old_to_new = Array(Int32).new(n + 1, 0)
+
+      i = 0
+      while i < n
+        old_to_new[i] = result.size
+
+        # 4-op fusions (require i+1, i+2, i+3 NOT to be jump targets)
+        if i + 3 < n && !targets.includes?(i + 1) && !targets.includes?(i + 2) && !targets.includes?(i + 3)
+          o0 = src[i]; o1 = src[i + 1]; o2 = src[i + 2]; o3 = src[i + 3]
+
+          # LocalGet(x); Const64(k); I32Add; LocalSet(x) -> LocalIncI32(x, k)
+          if o0.op.local_get? && o1.op.const64? && o2.op.i32_add? && o3.op.local_set? && o0.a == o3.a
+            result << FlatOp.new(FlatOpKind::LocalIncI32, o0.a, o1.b)
+            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size; old_to_new[i + 3] = result.size
+            i += 4
+            next
+          end
+
+          # LocalGet(d); LocalGet(s); I32Add; LocalSet(d) -> LocalAddLocalI32(d, s)
+          if o0.op.local_get? && o1.op.local_get? && o2.op.i32_add? && o3.op.local_set? &&
+             o0.a == o3.a && o0.a < 0xFFFF_u32 && o1.a < 0xFFFF_u32
+            result << FlatOp.new(FlatOpKind::LocalAddLocalI32, (o0.a << 16) | o1.a, 0_i64)
+            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size; old_to_new[i + 3] = result.size
+            i += 4
+            next
+          end
+
+          # LocalGet(a); LocalGet(b); I32GeU; JumpIf(target) -> BranchLocalGeU(a, b, target)
+          if o0.op.local_get? && o1.op.local_get? && o2.op.i32_ge_u? && o3.op.jump_if? &&
+             o0.a < 0xFFFF_u32 && o1.a < 0xFFFF_u32
+            result << FlatOp.new(FlatOpKind::BranchLocalGeU, (o0.a << 16) | o1.a, o3.a.to_i64)
+            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size; old_to_new[i + 3] = result.size
+            i += 4
+            next
+          end
+
+          # LocalGet(a); Const64(k); I32LtS; JumpIfZero(target) -> BranchLocalLtSImmZero(a, k, target)
+          if o0.op.local_get? && o1.op.const64? && o2.op.i32_lt_s? && o3.op.jump_if_zero? &&
+             o0.a < 0xFFFF_u32 && o1.b >= 0 && o1.b <= 4095
+            result << FlatOp.new(FlatOpKind::BranchLocalLtSImmZero, (o1.b.to_u32 << 16) | o0.a, o3.a.to_i64)
+            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size; old_to_new[i + 3] = result.size
+            i += 4
+            next
+          end
+        end
+
+        # 3-op fusions & constant folding
+        if i + 2 < n && !targets.includes?(i + 1) && !targets.includes?(i + 2)
+          o0 = src[i]; o1 = src[i + 1]; o2 = src[i + 2]
+
+          # Constant folding: Const64(a); Const64(b); binary_op -> Const64(folded)
+          if o0.op.const64? && o1.op.const64?
+            folded : Int64? = case o2.op
+            when .i32_add? then (o0.b.to_u32! &+ o1.b.to_u32!).to_u64.unsafe_as(Int64)
+            when .i32_sub? then (o0.b.to_u32! &- o1.b.to_u32!).to_u64.unsafe_as(Int64)
+            when .i32_mul? then (o0.b.to_u32! &* o1.b.to_u32!).to_u64.unsafe_as(Int64)
+            when .i32_and? then (o0.b.to_u32! & o1.b.to_u32!).to_u64.unsafe_as(Int64)
+            when .i32_or?  then (o0.b.to_u32! | o1.b.to_u32!).to_u64.unsafe_as(Int64)
+            when .i32_xor? then (o0.b.to_u32! ^ o1.b.to_u32!).to_u64.unsafe_as(Int64)
+            when .i64_add? then o0.b &+ o1.b
+            when .i64_sub? then o0.b &- o1.b
+            when .i64_mul? then o0.b &* o1.b
+            else                nil
+            end
+            if f = folded
+              result << FlatOp.new(FlatOpKind::Const64, 0_u32, f)
+              old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size
+              i += 3
+              next
+            end
+          end
+
+          # LocalGet(x); Const64(k); I32Sub -> LocalGetSubConstI32(x, k)
+          if o0.op.local_get? && o1.op.const64? && o2.op.i32_sub? && o1.b >= 0 && o1.b <= 4095
+            result << FlatOp.new(FlatOpKind::LocalGetSubConstI32, o0.a, o1.b)
+            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size
+            i += 3
+            next
+          end
+
+          # LocalGet(x); Const64(k); I32Add -> LocalGetAddConstI32(x, k)
+          if o0.op.local_get? && o1.op.const64? && o2.op.i32_add? && o1.b >= 0 && o1.b <= 4095
+            result << FlatOp.new(FlatOpKind::LocalGetAddConstI32, o0.a, o1.b)
+            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size
+            i += 3
+            next
+          end
+        end
+
+        # 2-op algebraic identities: Const64(0); I32Add/Sub/Or/Xor -> Nop; Const64(1); I32Mul -> Nop
+        if i + 1 < n && !targets.includes?(i + 1)
+          o0 = src[i]; o1 = src[i + 1]
+          if o0.op.const64? && o0.b == 0 && (o1.op.i32_add? || o1.op.i32_sub? || o1.op.i32_or? || o1.op.i32_xor? ||
+             o1.op.i64_add? || o1.op.i64_sub? || o1.op.i64_or? || o1.op.i64_xor?)
+            old_to_new[i + 1] = result.size
+            i += 2
+            next
+          end
+          if o0.op.const64? && o0.b == 1 && (o1.op.i32_mul? || o1.op.i64_mul?)
+            old_to_new[i + 1] = result.size
+            i += 2
+            next
+          end
+        end
+
+        result << src[i]
+        i += 1
+      end
+      old_to_new[n] = result.size
+
+      # Step 2: Remap all jump targets from old PCs to new PCs
+      result.size.times do |idx|
+        op = result[idx]
+        case op.op
+        when .jump?, .jump_if?, .jump_if_zero?
+          result[idx] = FlatOp.new(op.op, old_to_new[op.a.to_i32].to_u32, op.b)
+        when .branch_local_ge_u?, .branch_local_ge_u_imm?, .branch_local_lt_s_imm_zero?
+          result[idx] = FlatOp.new(op.op, op.a, old_to_new[op.b.to_i32].to_i64)
+        end
+      end
+
+      CompiledFunction.new(
+        ops: result.to_unsafe.to_slice(result.size),
+        param_count: compiled.param_count,
+        local_count: compiled.local_count,
+        result_count: compiled.result_count,
+        result_types: compiled.result_types
+      )
+    end
+  end
+end

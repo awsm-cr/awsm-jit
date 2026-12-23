@@ -1,0 +1,21 @@
+name: awsm-jit
+version: 0.1.0
+
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+crystal: '>= 1.18.2'
+
+dependencies:
+  awsm-ast:
+    github: awsm-cr/awsm-ast
+  awsm-asm:
+    github: awsm-cr/awsm-asm
+
+development_dependencies:
+  awsm-wast:
+    github: awsm-cr/awsm-wast
+  awsm-runtime:
+    github: awsm-cr/awsm-runtime
+
+license: MIT

@@ -1,0 +1,444 @@
+module Awsm::Runtime
+  # Flat bytecode opcodes for the high-performance unboxed-stack Wasm VM.
+  # Every instruction is a compact 16-byte value struct with pre-resolved
+  # branch targets, eliminating AST virtual dispatch, ControlFrame allocations,
+  # and boxed Value tagging in hot loops and recursive calls.
+  enum FlatOpKind : UInt8
+    Nop
+    Unreachable
+    Jump       # pc = a
+    JumpIf     # if pop_i32 != 0 -> pc = a
+    JumpIfZero # if pop_i32 == 0 -> pc = a
+    Return     # return from current frame
+    Call       # direct Wasm call: func_idx = a
+    ReturnCall # tail call: func_idx = a
+    Drop
+    Select
+
+    # Locals & Globals
+    LocalGet  # push locals[a]
+    LocalSet  # locals[a] = pop
+    LocalTee  # locals[a] = peek
+    GlobalGet # push global[a]
+    GlobalSet # global[a] = pop
+
+    # Constants
+    Const64 # push b.unsafe_as(UInt64) (covers i32, i64, f32, f64!)
+
+    # Memory (mem_idx in high bits / default mem 0, offset in b)
+    I32Load
+    I32Load8S
+    I32Load8U
+    I32Load16S
+    I32Load16U
+    I64Load
+    I64Load8S
+    I64Load8U
+    I64Load16S
+    I64Load16U
+    I64Load32S
+    I64Load32U
+    F32Load
+    F64Load
+    I32Store
+    I32Store8
+    I32Store16
+    I64Store
+    I64Store8
+    I64Store16
+    I64Store32
+    F32Store
+    F64Store
+
+    # i32 ops
+    I32Eqz
+    I32Eq
+    I32Ne
+    I32LtS
+    I32LtU
+    I32GtS
+    I32GtU
+    I32LeS
+    I32LeU
+    I32GeS
+    I32GeU
+    I32Clz
+    I32Ctz
+    I32Popcnt
+    I32Add
+    I32Sub
+    I32Mul
+    I32DivS
+    I32DivU
+    I32RemS
+    I32RemU
+    I32And
+    I32Or
+    I32Xor
+    I32Shl
+    I32ShrS
+    I32ShrU
+    I32Rotl
+    I32Rotr
+
+    # i64 ops
+    I64Eqz
+    I64Eq
+    I64Ne
+    I64LtS
+    I64LtU
+    I64GtS
+    I64GtU
+    I64LeS
+    I64LeU
+    I64GeS
+    I64GeU
+    I64Clz
+    I64Ctz
+    I64Popcnt
+    I64Add
+    I64Sub
+    I64Mul
+    I64DivS
+    I64DivU
+    I64RemS
+    I64RemU
+    I64And
+    I64Or
+    I64Xor
+    I64Shl
+    I64ShrS
+    I64ShrU
+    I64Rotl
+    I64Rotr
+
+    # f32 / f64 ops
+    F32Add
+    F32Sub
+    F32Mul
+    F32Div
+    F32Eq
+    F32Ne
+    F32Lt
+    F32Gt
+    F32Le
+    F32Ge
+    F64Add
+    F64Sub
+    F64Mul
+    F64Div
+    F64Eq
+    F64Ne
+    F64Lt
+    F64Gt
+    F64Le
+    F64Ge
+
+    # Conversions
+    I32WrapI64
+    I64ExtendI32S
+    I64ExtendI32U
+    I32Extend8S
+    I32Extend16S
+    I64Extend8S
+    I64Extend16S
+    I64Extend32S
+
+    # Fused Super-Instructions (emitted by JIT::Optimizer for Tier::Optimized)
+    LocalIncI32           # locals[a] = locals[a] + b (i32)
+    LocalAddLocalI32      # locals[a >> 16] = locals[a >> 16] + locals[a & 0xFFFF] (i32)
+    BranchLocalGeU        # if u32(locals[a >> 16]) >= u32(locals[a & 0xFFFF]) -> jump b
+    BranchLocalGeUImm     # if u32(locals[a & 0xFFFF]) >= u32(a >> 16) -> jump b (small imm) or b=target
+    BranchLocalLtSImmZero # if !(i32(locals[a & 0xFFFF]) < i32(a >> 16)) -> jump b
+    LocalGetSubConstI32   # push i32(locals[a]) - i32(b)
+    LocalGetAddConstI32   # push i32(locals[a]) + i32(b)
+  end
+
+  # Compact 16-byte flat instruction
+  struct FlatOp
+    property op : FlatOpKind
+    property a : UInt32
+    property b : Int64
+
+    def initialize(@op : FlatOpKind, @a : UInt32 = 0_u32, @b : Int64 = 0_i64)
+    end
+  end
+
+  # Compiled flat bytecode for a single WasmFunction
+  class CompiledFunction
+    getter ops : Slice(FlatOp)
+    getter param_count : Int32
+    getter local_count : Int32 # total locals (params + declared locals)
+    getter result_count : Int32
+    getter result_types : Array(Types::ValueType)
+
+    def initialize(@ops : Slice(FlatOp), @param_count : Int32, @local_count : Int32,
+                   @result_count : Int32, @result_types : Array(Types::ValueType))
+    end
+  end
+
+  # Compiles an AST::Function into a flat Slice(FlatOp) with pre-resolved jump targets.
+  # Returns nil if the function uses features that should run on the full AST executor
+  # (e.g., SIMD, WasmGC, Exception Handling, tables, multi-memory, br_table, multi-value blocks).
+  module BytecodeCompiler
+    private struct LabelInfo
+      property is_loop : Bool
+      property target_pc : Int32
+      property patch_indices : Array(Int32)
+
+      def initialize(@is_loop : Bool, @target_pc : Int32 = -1)
+        @patch_indices = [] of Int32
+      end
+    end
+
+    def self.compile(type : Types::FuncType, code : AST::Function, locals : Array(Types::ValueType)) : CompiledFunction?
+      # Only compile scalar (i32/i64/f32/f64) functions
+      locals.each do |t|
+        return nil unless t.i32? || t.i64? || t.f32? || t.f64?
+      end
+      type.results.types.each do |t|
+        return nil unless t.i32? || t.i64? || t.f32? || t.f64?
+      end
+
+      ops = [] of FlatOp
+      labels = [LabelInfo.new(is_loop: false)] # Function-level label
+
+      return nil unless emit_block(code.body, ops, labels)
+
+      # Patch function-level exit jumps
+      end_pc = ops.size
+      labels[0].patch_indices.each do |idx|
+        op = ops[idx]
+        ops[idx] = FlatOp.new(op.op, end_pc.to_u32, op.b)
+      end
+      ops << FlatOp.new(FlatOpKind::Return)
+
+      CompiledFunction.new(
+        ops: ops.to_unsafe.to_slice(ops.size),
+        param_count: type.params.types.size,
+        local_count: locals.size,
+        result_count: type.results.types.size,
+        result_types: type.results.types
+      )
+    end
+
+    private def self.emit_block(body : Array(AST::Instruction), ops : Array(FlatOp), labels : Array(LabelInfo)) : Bool
+      body.each do |instr|
+        return false unless emit_instr(instr, ops, labels)
+      end
+      true
+    end
+
+    private def self.emit_instr(instr : AST::Instruction, ops : Array(FlatOp), labels : Array(LabelInfo)) : Bool
+      case instr
+      when AST::I32ConstInstruction
+        ops << FlatOp.new(FlatOpKind::Const64, 0_u32, instr.value.unsafe_as(UInt32).to_u64.unsafe_as(Int64))
+      when AST::I64ConstInstruction
+        ops << FlatOp.new(FlatOpKind::Const64, 0_u32, instr.value)
+      when AST::F32ConstInstruction
+        ops << FlatOp.new(FlatOpKind::Const64, 0_u32, instr.value.unsafe_as(UInt32).to_u64.unsafe_as(Int64))
+      when AST::F64ConstInstruction
+        ops << FlatOp.new(FlatOpKind::Const64, 0_u32, instr.value.unsafe_as(Int64))
+      when AST::VarInstruction
+        case instr.opcode
+        when .local_get?  then ops << FlatOp.new(FlatOpKind::LocalGet, instr.index)
+        when .local_set?  then ops << FlatOp.new(FlatOpKind::LocalSet, instr.index)
+        when .local_tee?  then ops << FlatOp.new(FlatOpKind::LocalTee, instr.index)
+        when .global_get? then ops << FlatOp.new(FlatOpKind::GlobalGet, instr.index)
+        when .global_set? then ops << FlatOp.new(FlatOpKind::GlobalSet, instr.index)
+        else                   return false
+        end
+      when AST::BlockInstruction
+        # Only support simple void or single-value blocks without stack unwinding mismatches
+        return false if instr.block_type.kind.type_index? || instr.block_type.kind.multi_value?
+        if instr.opcode.loop?
+          loop_start = ops.size
+          labels << LabelInfo.new(is_loop: true, target_pc: loop_start)
+          return false unless emit_block(instr.body, ops, labels)
+          labels.pop
+        else # block
+          lbl = LabelInfo.new(is_loop: false)
+          labels << lbl
+          return false unless emit_block(instr.body, ops, labels)
+          labels.pop
+          end_pc = ops.size
+          lbl.patch_indices.each do |idx|
+            op = ops[idx]
+            ops[idx] = FlatOp.new(op.op, end_pc.to_u32, op.b)
+          end
+        end
+      when AST::IfInstruction
+        return false if instr.block_type.kind.type_index? || instr.block_type.kind.multi_value?
+        lbl = LabelInfo.new(is_loop: false)
+        labels << lbl
+        jmp_else_idx = ops.size
+        ops << FlatOp.new(FlatOpKind::JumpIfZero, 0_u32)
+        return false unless emit_block(instr.then_body, ops, labels)
+        if else_body = instr.else_body
+          jmp_end_idx = ops.size
+          ops << FlatOp.new(FlatOpKind::Jump, 0_u32)
+          else_pc = ops.size
+          ops[jmp_else_idx] = FlatOp.new(FlatOpKind::JumpIfZero, else_pc.to_u32)
+          return false unless emit_block(else_body, ops, labels)
+          end_pc = ops.size
+          ops[jmp_end_idx] = FlatOp.new(FlatOpKind::Jump, end_pc.to_u32)
+        else
+          end_pc = ops.size
+          ops[jmp_else_idx] = FlatOp.new(FlatOpKind::JumpIfZero, end_pc.to_u32)
+        end
+        labels.pop
+        lbl.patch_indices.each do |idx|
+          op = ops[idx]
+          ops[idx] = FlatOp.new(op.op, end_pc.to_u32, op.b)
+        end
+      when AST::BrInstruction
+        depth = instr.label_idx.to_i32
+        return false if depth >= labels.size
+        target_lbl = labels[labels.size - 1 - depth]
+        kind = instr.opcode.br? ? FlatOpKind::Jump : FlatOpKind::JumpIf
+        if target_lbl.is_loop
+          ops << FlatOp.new(kind, target_lbl.target_pc.to_u32)
+        else
+          target_lbl.patch_indices << ops.size
+          ops << FlatOp.new(kind, 0_u32)
+        end
+      when AST::CallInstruction
+        ops << FlatOp.new(FlatOpKind::Call, instr.func_idx)
+      when AST::ReturnCallInstruction
+        ops << FlatOp.new(FlatOpKind::ReturnCall, instr.func_idx)
+      when AST::MemoryInstruction
+        return false if instr.memarg.mem_idx != 0
+        off = instr.memarg.offset.unsafe_as(Int64)
+        kind = case instr.opcode
+               when .i32_load?     then FlatOpKind::I32Load
+               when .i32_load8_s?  then FlatOpKind::I32Load8S
+               when .i32_load8_u?  then FlatOpKind::I32Load8U
+               when .i32_load16_s? then FlatOpKind::I32Load16S
+               when .i32_load16_u? then FlatOpKind::I32Load16U
+               when .i64_load?     then FlatOpKind::I64Load
+               when .i64_load8_s?  then FlatOpKind::I64Load8S
+               when .i64_load8_u?  then FlatOpKind::I64Load8U
+               when .i64_load16_s? then FlatOpKind::I64Load16S
+               when .i64_load16_u? then FlatOpKind::I64Load16U
+               when .i64_load32_s? then FlatOpKind::I64Load32S
+               when .i64_load32_u? then FlatOpKind::I64Load32U
+               when .f32_load?     then FlatOpKind::F32Load
+               when .f64_load?     then FlatOpKind::F64Load
+               when .i32_store?    then FlatOpKind::I32Store
+               when .i32_store8?   then FlatOpKind::I32Store8
+               when .i32_store16?  then FlatOpKind::I32Store16
+               when .i64_store?    then FlatOpKind::I64Store
+               when .i64_store8?   then FlatOpKind::I64Store8
+               when .i64_store16?  then FlatOpKind::I64Store16
+               when .i64_store32?  then FlatOpKind::I64Store32
+               when .f32_store?    then FlatOpKind::F32Store
+               when .f64_store?    then FlatOpKind::F64Store
+               else                     return false
+               end
+        ops << FlatOp.new(kind, 0_u32, off)
+      when AST::SimpleInstruction
+        kind = case instr.opcode
+               when .nop?              then FlatOpKind::Nop
+               when .unreachable?      then FlatOpKind::Unreachable
+               when .return?           then FlatOpKind::Return
+               when .drop?             then FlatOpKind::Drop
+               when .select?           then FlatOpKind::Select
+               when .i32_eqz?          then FlatOpKind::I32Eqz
+               when .i32_eq?           then FlatOpKind::I32Eq
+               when .i32_ne?           then FlatOpKind::I32Ne
+               when .i32_lt_s?         then FlatOpKind::I32LtS
+               when .i32_lt_u?         then FlatOpKind::I32LtU
+               when .i32_gt_s?         then FlatOpKind::I32GtS
+               when .i32_gt_u?         then FlatOpKind::I32GtU
+               when .i32_le_s?         then FlatOpKind::I32LeS
+               when .i32_le_u?         then FlatOpKind::I32LeU
+               when .i32_ge_s?         then FlatOpKind::I32GeS
+               when .i32_ge_u?         then FlatOpKind::I32GeU
+               when .i32_clz?          then FlatOpKind::I32Clz
+               when .i32_ctz?          then FlatOpKind::I32Ctz
+               when .i32_popcnt?       then FlatOpKind::I32Popcnt
+               when .i32_add?          then FlatOpKind::I32Add
+               when .i32_sub?          then FlatOpKind::I32Sub
+               when .i32_mul?          then FlatOpKind::I32Mul
+               when .i32_div_s?        then FlatOpKind::I32DivS
+               when .i32_div_u?        then FlatOpKind::I32DivU
+               when .i32_rem_s?        then FlatOpKind::I32RemS
+               when .i32_rem_u?        then FlatOpKind::I32RemU
+               when .i32_and?          then FlatOpKind::I32And
+               when .i32_or?           then FlatOpKind::I32Or
+               when .i32_xor?          then FlatOpKind::I32Xor
+               when .i32_shl?          then FlatOpKind::I32Shl
+               when .i32_shr_s?        then FlatOpKind::I32ShrS
+               when .i32_shr_u?        then FlatOpKind::I32ShrU
+               when .i32_rotl?         then FlatOpKind::I32Rotl
+               when .i32_rotr?         then FlatOpKind::I32Rotr
+               when .i64_eqz?          then FlatOpKind::I64Eqz
+               when .i64_eq?           then FlatOpKind::I64Eq
+               when .i64_ne?           then FlatOpKind::I64Ne
+               when .i64_lt_s?         then FlatOpKind::I64LtS
+               when .i64_lt_u?         then FlatOpKind::I64LtU
+               when .i64_gt_s?         then FlatOpKind::I64GtS
+               when .i64_gt_u?         then FlatOpKind::I64GtU
+               when .i64_le_s?         then FlatOpKind::I64LeS
+               when .i64_le_u?         then FlatOpKind::I64LeU
+               when .i64_ge_s?         then FlatOpKind::I64GeS
+               when .i64_ge_u?         then FlatOpKind::I64GeU
+               when .i64_clz?          then FlatOpKind::I64Clz
+               when .i64_ctz?          then FlatOpKind::I64Ctz
+               when .i64_popcnt?       then FlatOpKind::I64Popcnt
+               when .i64_add?          then FlatOpKind::I64Add
+               when .i64_sub?          then FlatOpKind::I64Sub
+               when .i64_mul?          then FlatOpKind::I64Mul
+               when .i64_div_s?        then FlatOpKind::I64DivS
+               when .i64_div_u?        then FlatOpKind::I64DivU
+               when .i64_rem_s?        then FlatOpKind::I64RemS
+               when .i64_rem_u?        then FlatOpKind::I64RemU
+               when .i64_and?          then FlatOpKind::I64And
+               when .i64_or?           then FlatOpKind::I64Or
+               when .i64_xor?          then FlatOpKind::I64Xor
+               when .i64_shl?          then FlatOpKind::I64Shl
+               when .i64_shr_s?        then FlatOpKind::I64ShrS
+               when .i64_shr_u?        then FlatOpKind::I64ShrU
+               when .i64_rotl?         then FlatOpKind::I64Rotl
+               when .i64_rotr?         then FlatOpKind::I64Rotr
+               when .f32_add?          then FlatOpKind::F32Add
+               when .f32_sub?          then FlatOpKind::F32Sub
+               when .f32_mul?          then FlatOpKind::F32Mul
+               when .f32_div?          then FlatOpKind::F32Div
+               when .f32_eq?           then FlatOpKind::F32Eq
+               when .f32_ne?           then FlatOpKind::F32Ne
+               when .f32_lt?           then FlatOpKind::F32Lt
+               when .f32_gt?           then FlatOpKind::F32Gt
+               when .f32_le?           then FlatOpKind::F32Le
+               when .f32_ge?           then FlatOpKind::F32Ge
+               when .f64_add?          then FlatOpKind::F64Add
+               when .f64_sub?          then FlatOpKind::F64Sub
+               when .f64_mul?          then FlatOpKind::F64Mul
+               when .f64_div?          then FlatOpKind::F64Div
+               when .f64_eq?           then FlatOpKind::F64Eq
+               when .f64_ne?           then FlatOpKind::F64Ne
+               when .f64_lt?           then FlatOpKind::F64Lt
+               when .f64_gt?           then FlatOpKind::F64Gt
+               when .f64_le?           then FlatOpKind::F64Le
+               when .f64_ge?           then FlatOpKind::F64Ge
+               when .i32_wrap_i64?     then FlatOpKind::I32WrapI64
+               when .i64_extend_i32_s? then FlatOpKind::I64ExtendI32S
+               when .i64_extend_i32_u? then FlatOpKind::I64ExtendI32U
+               when .i32_extend8_s?    then FlatOpKind::I32Extend8S
+               when .i32_extend16_s?   then FlatOpKind::I32Extend16S
+               when .i64_extend8_s?    then FlatOpKind::I64Extend8S
+               when .i64_extend16_s?   then FlatOpKind::I64Extend16S
+               when .i64_extend32_s?   then FlatOpKind::I64Extend32S
+               else                         return false
+               end
+        ops << FlatOp.new(kind)
+      else
+        return false
+      end
+      true
+    end
+  end
+
+  # High-performance flat bytecode VM with unboxed UInt64 stack and contiguous
+
+end
