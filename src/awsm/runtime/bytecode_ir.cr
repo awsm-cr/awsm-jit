@@ -440,5 +440,4 @@ module Awsm::Runtime
   end
 
   # High-performance flat bytecode VM with unboxed UInt64 stack and contiguous
-
 end
