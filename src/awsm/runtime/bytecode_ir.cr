@@ -163,6 +163,9 @@ module Awsm::Runtime
     LocalGetLocalGetF64Add   # push f64(locals[a >> 16]) + f64(locals[a & 0xFFFF])
     LocalGetLocalGetF64Sub   # push f64(locals[a >> 16]) - f64(locals[a & 0xFFFF])
     LocalGetLocalGetF64Mul   # push f64(locals[a >> 16]) * f64(locals[a & 0xFFFF])
+    AddLocalI32              # tos = i32(tos) + i32(locals[a])
+    ShlConstI32              # tos = i32(tos) << (b & 31)
+    F64AddLocal              # tos = f64(tos) + f64(locals[a])
   end
 
   # Compact 16-byte flat instruction
@@ -182,9 +185,11 @@ module Awsm::Runtime
     getter local_count : Int32 # total locals (params + declared locals)
     getter result_count : Int32
     getter result_types : Array(Types::ValueType)
+    getter local_types : Array(Types::ValueType)
 
     def initialize(@ops : Slice(FlatOp), @param_count : Int32, @local_count : Int32,
-                   @result_count : Int32, @result_types : Array(Types::ValueType))
+                   @result_count : Int32, @result_types : Array(Types::ValueType),
+                   @local_types : Array(Types::ValueType) = [] of Types::ValueType)
     end
   end
 
@@ -229,7 +234,8 @@ module Awsm::Runtime
         param_count: type.params.types.size,
         local_count: locals.size,
         result_count: type.results.types.size,
-        result_types: type.results.types
+        result_types: type.results.types,
+        local_types: locals
       )
     end
 

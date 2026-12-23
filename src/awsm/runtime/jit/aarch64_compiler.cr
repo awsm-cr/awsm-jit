@@ -12,6 +12,8 @@ module Awsm::Runtime::JIT
   # - Explicit call-depth protection (never overflows Fiber host stack)
   # - Cooperative Fiber preemption (`fuel` check on every loop back-edge and tail-call)
   # - Zero signal handlers, zero `setjmp`/`longjmp`: traps return cleanly to Crystal
+  # - Tier::Optimized: 12 GPR locals (X27,X28,X6..X15) + 8 native FP locals (D8..D15) +
+  #   typed Top-of-Stack register caching (X5 / D2) + direct cross-function JIT calls!
   module AArch64Compiler
     alias Asm = AArch64Assembler
     alias Cond = AArch64Assembler::Cond
@@ -26,42 +28,22 @@ module Awsm::Runtime::JIT
     REG_DEPTH     = Asm::X25
     REG_MAX_DEPTH = Asm::X26
 
-    # Hardware register-allocated hot locals for Tier::Optimized (locals 0..11)
-    # X27, X28 are callee-saved; X6..X15 are caller-saved (spilled only around rare yield_stub & self-calls)
-    REG_LOCAL_0  = Asm::X27
-    REG_LOCAL_1  = Asm::X28
-    REG_LOCAL_2  = Asm::X14
-    REG_LOCAL_3  = Asm::X15
-    REG_LOCAL_4  = Asm::X13
-    REG_LOCAL_5  = Asm::X12
-    REG_LOCAL_6  = Asm::X11
-    REG_LOCAL_7  = Asm::X10
-    REG_LOCAL_8  = Asm::X9
-    REG_LOCAL_9  = Asm::X8
-    REG_LOCAL_10 = Asm::X7
-    REG_LOCAL_11 = Asm::X6
+    # Top-of-Stack (TOS) register cache (never live across branches, yields, or calls)
+    REG_TOS = Asm::X5
+    FPR_TOS = Asm::D2
 
-    @[AlwaysInline]
-    private def self.local_reg(idx : UInt32, regalloc : Bool) : UInt32?
-      return nil unless regalloc
-      case idx
-      when  0_u32 then REG_LOCAL_0
-      when  1_u32 then REG_LOCAL_1
-      when  2_u32 then REG_LOCAL_2
-      when  3_u32 then REG_LOCAL_3
-      when  4_u32 then REG_LOCAL_4
-      when  5_u32 then REG_LOCAL_5
-      when  6_u32 then REG_LOCAL_6
-      when  7_u32 then REG_LOCAL_7
-      when  8_u32 then REG_LOCAL_8
-      when  9_u32 then REG_LOCAL_9
-      when 10_u32 then REG_LOCAL_10
-      when 11_u32 then REG_LOCAL_11
-      else             nil
-      end
-    end
+    # Hardware register pools for Tier::Optimized locals
+    # GPRs: X27, X28 are callee-saved; X6..X15 are caller-saved (preserved in yield_stub & spilled around calls)
+    GPR_POOL = StaticArray[
+      Asm::X27, Asm::X28, Asm::X14, Asm::X15, Asm::X13, Asm::X12,
+      Asm::X11, Asm::X10, Asm::X9, Asm::X8, Asm::X7, Asm::X6,
+    ]
+    # FPRs: D8..D15 are AAPCS64 callee-saved (zero yield_stub overhead; saved in outer prologue iff used!)
+    FPR_POOL = StaticArray[
+      Asm::D8, Asm::D9, Asm::D10, Asm::D11, Asm::D12, Asm::D13, Asm::D14, Asm::D15,
+    ]
 
-    # Context field byte offsets
+    # Context field byte offsets (matches JitContext in context.cr)
     OFF_MEM_BASE   =  0
     OFF_MEM_SIZE   =  8
     OFF_STACK_PTR  = 16
@@ -71,8 +53,111 @@ module Awsm::Runtime::JIT
     OFF_TRAP_CODE  = 48
     OFF_CALL_DEPTH = 52
     OFF_MAX_DEPTH  = 56
+    OFF_FUNC_TABLE = 64
 
     FUEL_REFILL = 10_000_u32
+
+    private enum TosKind : UInt8
+      None
+      Gpr
+      Fpr
+    end
+
+    private class TosState
+      property kind : TosKind = TosKind::None
+
+      def initialize(@a : Asm)
+      end
+
+      @[AlwaysInline]
+      def flush : Nil
+        case @kind
+        when .gpr?
+          @a.str_post(REG_TOS, REG_VSP, 8)
+          @kind = TosKind::None
+        when .fpr?
+          @a.str_d_post(FPR_TOS, REG_VSP, 8)
+          @kind = TosKind::None
+        end
+      end
+
+      @[AlwaysInline]
+      def push_gpr(src : UInt32) : Nil
+        flush
+        @a.mov(REG_TOS, src) if src != REG_TOS
+        @kind = TosKind::Gpr
+      end
+
+      @[AlwaysInline]
+      def push_fpr(src : UInt32) : Nil
+        flush
+        @a.fmov_d(FPR_TOS, src) if src != FPR_TOS
+        @kind = TosKind::Fpr
+      end
+
+      @[AlwaysInline]
+      def pop_gpr(dst : UInt32) : Nil
+        case @kind
+        when .gpr?
+          @a.mov(dst, REG_TOS) if dst != REG_TOS
+          @kind = TosKind::None
+        when .fpr?
+          @a.fmov_x_from_d(dst, FPR_TOS)
+          @kind = TosKind::None
+        else
+          @a.ldr_pre(dst, REG_VSP, -8)
+        end
+      end
+
+      @[AlwaysInline]
+      def pop_fpr(dst : UInt32) : Nil
+        case @kind
+        when .fpr?
+          @a.fmov_d(dst, FPR_TOS) if dst != FPR_TOS
+          @kind = TosKind::None
+        when .gpr?
+          @a.fmov_d_from_x(dst, REG_TOS)
+          @kind = TosKind::None
+        else
+          @a.ldr_d_pre(dst, REG_VSP, -8)
+        end
+      end
+
+      @[AlwaysInline]
+      def peek_gpr(dst : UInt32) : Nil
+        case @kind
+        when .gpr?
+          @a.mov(dst, REG_TOS) if dst != REG_TOS
+        when .fpr?
+          @a.fmov_x_from_d(dst, FPR_TOS)
+        else
+          @a.sub_imm(Asm::X1, REG_VSP, 8_u32)
+          @a.ldr(dst, Asm::X1, 0)
+        end
+      end
+
+      @[AlwaysInline]
+      def peek_fpr(dst : UInt32) : Nil
+        case @kind
+        when .fpr?
+          @a.fmov_d(dst, FPR_TOS) if dst != FPR_TOS
+        when .gpr?
+          @a.fmov_d_from_x(dst, REG_TOS)
+        else
+          @a.sub_imm(Asm::X1, REG_VSP, 8_u32)
+          @a.ldr_d(dst, Asm::X1, 0)
+        end
+      end
+
+      @[AlwaysInline]
+      def drop : Nil
+        if @kind.none?
+          @a.sub_imm(REG_VSP, REG_VSP, 8_u32)
+        else
+          @kind = TosKind::None
+        end
+      end
+    end
 
     def self.supported? : Bool
       {% if flag?(:aarch64) && (flag?(:darwin) || flag?(:linux)) %}
@@ -84,18 +169,57 @@ module Awsm::Runtime::JIT
 
     # Compile a `CompiledFunction` to native AArch64 machine code.
     # `self_func_idx` is this function's module-local index (for fast self-calls & tail calls).
+    # `module_func_sigs` maps module func_idx -> {param_count, local_count} for cross-function JIT calls.
     # Returns nil if any instruction is not yet lowered by the JIT (falls back cleanly to FlatVM).
-    def self.compile(compiled : CompiledFunction, self_func_idx : UInt32? = nil, tier : Tier = Tier::Baseline) : CompiledJitFunction?
+    def self.compile(
+      compiled : CompiledFunction,
+      self_func_idx : UInt32? = nil,
+      tier : Tier = Tier::Baseline,
+      module_func_sigs : Array({Int32, Int32})? = nil,
+    ) : CompiledJitFunction?
       return nil unless supported?
       return nil if compiled.local_count > 256 # Keep scaled offsets within imm12
 
       regalloc = tier.optimized?
       effective = regalloc ? Optimizer.optimize(compiled) : compiled
       ops = effective.ops
-      a = Asm.new(ops.size * 6 + 96)
-      num_reg_locals = regalloc ? Math.min(effective.local_count, 12) : 0
+      a = Asm.new(ops.size * 6 + 128)
+      tos = TosState.new(a)
 
-      # --- Outer Entry Prologue (called from Crystal with X0 = JitContext*) ---
+      # Allocate hardware GPR and FPR registers to locals for Tier::Optimized
+      gpr_map = Array(UInt32?).new(effective.local_count, nil)
+      fpr_map = Array(UInt32?).new(effective.local_count, nil)
+      used_gpr = 0
+      used_fpr = 0
+      if regalloc
+        ltypes = effective.local_types
+        effective.local_count.times do |li|
+          if li < ltypes.size && ltypes[li].f64?
+            if used_fpr < FPR_POOL.size
+              fpr_map[li] = FPR_POOL[used_fpr]
+              used_fpr += 1
+            end
+          elsif used_gpr < GPR_POOL.size
+            gpr_map[li] = GPR_POOL[used_gpr]
+            used_gpr += 1
+          end
+        end
+      end
+
+      # Precompute jump targets so TOS register cache flushes cleanly at every merge point
+      jump_targets = Slice(Bool).new(ops.size + 1, false)
+      ops.each do |instr|
+        case instr.op
+        when .jump?, .jump_if?, .jump_if_zero?
+          t = instr.a.to_i32
+          jump_targets[t] = true if t >= 0 && t <= ops.size
+        when .branch_local_ge_u?, .branch_local_ge_u_imm?, .branch_local_lt_s_imm_zero?
+          t = instr.b.to_i32
+          jump_targets[t] = true if t >= 0 && t <= ops.size
+        end
+      end
+
+      # --- Outer Entry Prologue (called from Crystal or another JIT function with X0 = JitContext*) ---
       # Save callee-saved registers FP, LR, X19..X28 (12 regs = 96 bytes, 16-byte aligned)
       a.stp_pre(Asm::FP, Asm::LR, Asm::SP, -96)
       a.stp(Asm::X19, Asm::X20, Asm::SP, 16)
@@ -103,6 +227,14 @@ module Awsm::Runtime::JIT
       a.stp(Asm::X23, Asm::X24, Asm::SP, 48)
       a.stp(Asm::X25, Asm::X26, Asm::SP, 64)
       a.stp(Asm::X27, Asm::X28, Asm::SP, 80)
+
+      # Save callee-saved D8..D15 (64 bytes, 16-byte aligned) if any f64 local is register-allocated
+      if used_fpr > 0
+        a.stp_d_pre(Asm::D8, Asm::D9, Asm::SP, -64)
+        a.stp_d(Asm::D10, Asm::D11, Asm::SP, 16)
+        a.stp_d(Asm::D12, Asm::D13, Asm::SP, 32)
+        a.stp_d(Asm::D14, Asm::D15, Asm::SP, 48)
+      end
 
       # Pin JitContext fields into callee-saved registers
       a.mov(REG_CTX, Asm::X0)
@@ -114,13 +246,17 @@ module Awsm::Runtime::JIT
       a.ldr_w(REG_DEPTH, REG_CTX, OFF_CALL_DEPTH)
       a.ldr_w(REG_MAX_DEPTH, REG_CTX, OFF_MAX_DEPTH)
 
-      # Pre-load hot locals 0..3 into hardware registers for Tier::Optimized
-      num_reg_locals.times do |li|
-        a.ldr(local_reg(li.to_u32, true).not_nil!, REG_LOCALS, li * 8)
+      # Pre-load register-allocated GPR & FPR locals from REG_LOCALS
+      effective.local_count.times do |li|
+        if r = gpr_map[li]
+          a.ldr(r, REG_LOCALS, li * 8)
+        elsif d = fpr_map[li]
+          a.ldr_d(d, REG_LOCALS, li * 8)
+        end
       end
 
       # Call internal body (so internal `ret` returns cleanly to outer epilogue,
-      # and self-recursion can `bl body_start` without re-saving X19..X28!)
+      # and self-recursion can `bl body_start` without re-saving X19..X28 / D8..D15!)
       call_body_patch = a.pos
       a.bl(0) # patched to body_start
 
@@ -128,7 +264,12 @@ module Awsm::Runtime::JIT
       # Store updated VSP and fuel back to JitContext
       a.str(REG_VSP, REG_CTX, OFF_STACK_PTR)
       a.str(REG_FUEL, REG_CTX, OFF_FUEL)
-      # Restore callee-saved registers and return to Crystal
+      if used_fpr > 0
+        a.ldp_d(Asm::D14, Asm::D15, Asm::SP, 48)
+        a.ldp_d(Asm::D12, Asm::D13, Asm::SP, 32)
+        a.ldp_d(Asm::D10, Asm::D11, Asm::SP, 16)
+        a.ldp_d_post(Asm::D8, Asm::D9, Asm::SP, 64)
+      end
       a.ldp(Asm::X27, Asm::X28, Asm::SP, 80)
       a.ldp(Asm::X25, Asm::X26, Asm::SP, 64)
       a.ldp(Asm::X23, Asm::X24, Asm::SP, 48)
@@ -141,56 +282,68 @@ module Awsm::Runtime::JIT
       body_start = a.pos
       a.code[call_body_patch] = 0x94000000_u32 | ((body_start - call_body_patch).to_u32 & 0x03FF_FFFF_u32)
 
-      # Save LR for internal calls (16-byte aligned frame)
       a.stp_pre(Asm::FP, Asm::LR, Asm::SP, -16)
-      body_tail_entry = a.pos # Tail-calls jump right here (keeping the same FP/LR frame!)
+      body_tail_entry = a.pos
 
-      # Track bytecode PC -> native instruction offset for branch patching
       pc_to_native = Array(Int32).new(ops.size + 1, 0)
-      branch_patches = [] of {Int32, Int32, Symbol, Cond?, UInt32} # {asm_idx, target_bc_pc, kind, cond, reg}
+      branch_patches = [] of {Int32, Int32, Symbol, Cond?, UInt32}
       return_patches = [] of Int32
-      trap_patches = [] of {Int32, TrapCode, Cond?, UInt32} # {asm_idx, code, cond (nil = unconditional b, else b.cond/cbz), reg}
-      yield_patches = [] of Int32                           # {asm_idx of b.le to yield helper}
+      trap_patches = [] of {Int32, TrapCode, Cond?, UInt32}
+      yield_patches = [] of Int32
 
       ops.each_with_index do |instr, bc_pc|
+        # Flush TOS cache before any control-flow merge target
+        tos.flush if jump_targets[bc_pc]
         pc_to_native[bc_pc] = a.pos
 
         case instr.op
         when .nop?
           # Emit nothing!
         when .unreachable?
+          tos.flush
           trap_patches << {a.pos, TrapCode::Unreachable, nil, 0_u32}
           a.b(0)
         when .const64?
-          a.mov_imm64(Asm::X0, instr.b.unsafe_as(UInt64))
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.flush
+          a.mov_imm64(REG_TOS, instr.b.unsafe_as(UInt64))
+          tos.kind = TosKind::Gpr
         when .local_get?
-          if r = local_reg(instr.a, regalloc)
-            a.str_post(r, REG_VSP, 8)
+          idx = instr.a.to_i32
+          if r = gpr_map[idx]
+            tos.push_gpr(r)
+          elsif d = fpr_map[idx]
+            tos.push_fpr(d)
           else
-            a.ldr(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
-            a.str_post(Asm::X0, REG_VSP, 8)
+            tos.flush
+            a.ldr(REG_TOS, REG_LOCALS, idx * 8)
+            tos.kind = TosKind::Gpr
           end
         when .local_set?
-          if r = local_reg(instr.a, regalloc)
-            a.ldr_pre(r, REG_VSP, -8)
+          idx = instr.a.to_i32
+          if r = gpr_map[idx]
+            tos.pop_gpr(r)
+          elsif d = fpr_map[idx]
+            tos.pop_fpr(d)
           else
-            a.ldr_pre(Asm::X0, REG_VSP, -8)
-            a.str(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
+            tos.pop_gpr(Asm::X0)
+            a.str(Asm::X0, REG_LOCALS, idx * 8)
           end
         when .local_tee?
-          a.sub_imm(Asm::X1, REG_VSP, 8_u32)
-          if r = local_reg(instr.a, regalloc)
-            a.ldr(r, Asm::X1, 0)
+          idx = instr.a.to_i32
+          if r = gpr_map[idx]
+            tos.peek_gpr(r)
+          elsif d = fpr_map[idx]
+            tos.peek_fpr(d)
           else
-            a.ldr(Asm::X0, Asm::X1, 0)
-            a.str(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
+            tos.peek_gpr(Asm::X0)
+            a.str(Asm::X0, REG_LOCALS, idx * 8)
           end
 
           # --- Fused Super-Instructions (Tier::Optimized, ZERO virtual stack traffic!) ---
         when .local_inc_i32?
           delta = instr.b.to_i32!
-          if r = local_reg(instr.a, regalloc)
+          idx = instr.a.to_i32
+          if r = gpr_map[idx]
             if delta >= 0 && delta <= 4095
               a.add_w_imm(r, r, delta.to_u32)
             else
@@ -198,81 +351,90 @@ module Awsm::Runtime::JIT
               a.add_w(r, r, Asm::X0)
             end
           else
-            a.ldr_w(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
+            a.ldr_w(Asm::X0, REG_LOCALS, idx * 8)
             if delta >= 0 && delta <= 4095
               a.add_w_imm(Asm::X0, Asm::X0, delta.to_u32)
             else
               a.mov_imm32(Asm::X1, delta.unsafe_as(UInt32))
               a.add_w(Asm::X0, Asm::X0, Asm::X1)
             end
-            a.str(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
+            a.str(Asm::X0, REG_LOCALS, idx * 8)
           end
         when .local_add_local_i32?
-          dst_i = instr.a >> 16
-          src_i = instr.a & 0xFFFF_u32
-          rd = local_reg(dst_i, regalloc)
-          rs = local_reg(src_i, regalloc)
+          dst_i = (instr.a >> 16).to_i32
+          src_i = (instr.a & 0xFFFF_u32).to_i32
+          rd = gpr_map[dst_i]
+          rs = gpr_map[src_i]
           if rd && rs
             a.add_w(rd, rd, rs)
           elsif rd
-            a.ldr_w(Asm::X0, REG_LOCALS, src_i.to_i32 * 8)
+            a.ldr_w(Asm::X0, REG_LOCALS, src_i * 8)
             a.add_w(rd, rd, Asm::X0)
           elsif rs
-            a.ldr_w(Asm::X0, REG_LOCALS, dst_i.to_i32 * 8)
+            a.ldr_w(Asm::X0, REG_LOCALS, dst_i * 8)
             a.add_w(Asm::X0, Asm::X0, rs)
-            a.str(Asm::X0, REG_LOCALS, dst_i.to_i32 * 8)
+            a.str(Asm::X0, REG_LOCALS, dst_i * 8)
           else
-            a.ldr_w(Asm::X0, REG_LOCALS, dst_i.to_i32 * 8)
-            a.ldr_w(Asm::X1, REG_LOCALS, src_i.to_i32 * 8)
+            a.ldr_w(Asm::X0, REG_LOCALS, dst_i * 8)
+            a.ldr_w(Asm::X1, REG_LOCALS, src_i * 8)
             a.add_w(Asm::X0, Asm::X0, Asm::X1)
-            a.str(Asm::X0, REG_LOCALS, dst_i.to_i32 * 8)
+            a.str(Asm::X0, REG_LOCALS, dst_i * 8)
           end
         when .branch_local_ge_u?
-          la = instr.a >> 16
-          lb = instr.a & 0xFFFF_u32
+          tos.flush
+          la = (instr.a >> 16).to_i32
+          lb = (instr.a & 0xFFFF_u32).to_i32
           target_bc = instr.b.to_i32
-          ra = local_reg(la, regalloc) || (a.ldr_w(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
-          rb = local_reg(lb, regalloc) || (a.ldr_w(Asm::X1, REG_LOCALS, lb.to_i32 * 8); Asm::X1)
+          ra = gpr_map[la] || (a.ldr_w(Asm::X0, REG_LOCALS, la * 8); Asm::X0)
+          rb = gpr_map[lb] || (a.ldr_w(Asm::X1, REG_LOCALS, lb * 8); Asm::X1)
           a.cmp_w(ra, rb)
           branch_patches << {a.pos, target_bc, :b_cond, Cond::HS, 0_u32}
           a.b_cond(Cond::HS, 0)
         when .branch_local_ge_u_imm?
-          la = instr.a & 0xFFFF_u32
+          tos.flush
+          la = (instr.a & 0xFFFF_u32).to_i32
           imm = instr.a >> 16
           target_bc = instr.b.to_i32
-          ra = local_reg(la, regalloc) || (a.ldr_w(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
+          ra = gpr_map[la] || (a.ldr_w(Asm::X0, REG_LOCALS, la * 8); Asm::X0)
           a.cmp_w_imm(ra, imm)
           branch_patches << {a.pos, target_bc, :b_cond, Cond::HS, 0_u32}
           a.b_cond(Cond::HS, 0)
         when .branch_local_lt_s_imm_zero?
-          la = instr.a & 0xFFFF_u32
+          tos.flush
+          la = (instr.a & 0xFFFF_u32).to_i32
           imm = instr.a >> 16
           target_bc = instr.b.to_i32
-          ra = local_reg(la, regalloc) || (a.ldr_w(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
+          ra = gpr_map[la] || (a.ldr_w(Asm::X0, REG_LOCALS, la * 8); Asm::X0)
           a.cmp_w_imm(ra, imm)
           branch_patches << {a.pos, target_bc, :b_cond, Cond::GE, 0_u32}
           a.b_cond(Cond::GE, 0)
         when .local_get_sub_const_i32?
-          if r = local_reg(instr.a, regalloc)
-            a.sub_w_imm(Asm::X0, r, instr.b.to_u32!)
+          tos.flush
+          idx = instr.a.to_i32
+          if r = gpr_map[idx]
+            a.sub_w_imm(REG_TOS, r, instr.b.to_u32!)
           else
-            a.ldr_w(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
-            a.sub_w_imm(Asm::X0, Asm::X0, instr.b.to_u32!)
+            a.ldr_w(REG_TOS, REG_LOCALS, idx * 8)
+            a.sub_w_imm(REG_TOS, REG_TOS, instr.b.to_u32!)
           end
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.kind = TosKind::Gpr
         when .local_get_add_const_i32?
-          if r = local_reg(instr.a, regalloc)
-            a.add_w_imm(Asm::X0, r, instr.b.to_u32!)
+          tos.flush
+          idx = instr.a.to_i32
+          if r = gpr_map[idx]
+            a.add_w_imm(REG_TOS, r, instr.b.to_u32!)
           else
-            a.ldr_w(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
-            a.add_w_imm(Asm::X0, Asm::X0, instr.b.to_u32!)
+            a.ldr_w(REG_TOS, REG_LOCALS, idx * 8)
+            a.add_w_imm(REG_TOS, REG_TOS, instr.b.to_u32!)
           end
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.kind = TosKind::Gpr
         when .local_get_i32_load?
-          if r = local_reg(instr.a, regalloc)
+          tos.flush
+          idx = instr.a.to_i32
+          if r = gpr_map[idx]
             a.mov_w(Asm::X0, r)
           else
-            a.ldr_w(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
+            a.ldr_w(Asm::X0, REG_LOCALS, idx * 8)
           end
           off = instr.b.to_u64!
           if off != 0
@@ -283,15 +445,15 @@ module Awsm::Runtime::JIT
           a.cmp(Asm::X2, REG_MEM_SIZE)
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
-          a.ldr_w_reg(Asm::X0, REG_MEM_BASE, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.ldr_w_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          tos.kind = TosKind::Gpr
         when .local_get_local_get_i32_store?
-          addr_i = instr.a >> 16
-          val_i = instr.a & 0xFFFF_u32
-          if ra = local_reg(addr_i, regalloc)
+          addr_i = (instr.a >> 16).to_i32
+          val_i = (instr.a & 0xFFFF_u32).to_i32
+          if ra = gpr_map[addr_i]
             a.mov_w(Asm::X0, ra)
           else
-            a.ldr_w(Asm::X0, REG_LOCALS, addr_i.to_i32 * 8)
+            a.ldr_w(Asm::X0, REG_LOCALS, addr_i * 8)
           end
           off = instr.b.to_u64!
           if off != 0
@@ -302,13 +464,15 @@ module Awsm::Runtime::JIT
           a.cmp(Asm::X2, REG_MEM_SIZE)
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
-          rv = local_reg(val_i, regalloc) || (a.ldr_w(Asm::X1, REG_LOCALS, val_i.to_i32 * 8); Asm::X1)
+          rv = gpr_map[val_i] || (a.ldr_w(Asm::X1, REG_LOCALS, val_i * 8); Asm::X1)
           a.str_w_reg(rv, REG_MEM_BASE, Asm::X0)
         when .local_get_i32_load8_u?
-          if r = local_reg(instr.a, regalloc)
+          tos.flush
+          idx = instr.a.to_i32
+          if r = gpr_map[idx]
             a.mov_w(Asm::X0, r)
           else
-            a.ldr_w(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
+            a.ldr_w(Asm::X0, REG_LOCALS, idx * 8)
           end
           off = instr.b.to_u64!
           if off != 0
@@ -319,15 +483,15 @@ module Awsm::Runtime::JIT
           a.cmp(Asm::X2, REG_MEM_SIZE)
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
-          a.ldrb_reg(Asm::X0, REG_MEM_BASE, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.ldrb_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          tos.kind = TosKind::Gpr
         when .local_get_const_i32_store8?
-          addr_i = instr.a & 0xFFFF_u32
+          addr_i = (instr.a & 0xFFFF_u32).to_i32
           val8 = (instr.a >> 16) & 0xFF_u32
-          if ra = local_reg(addr_i, regalloc)
+          if ra = gpr_map[addr_i]
             a.mov_w(Asm::X0, ra)
           else
-            a.ldr_w(Asm::X0, REG_LOCALS, addr_i.to_i32 * 8)
+            a.ldr_w(Asm::X0, REG_LOCALS, addr_i * 8)
           end
           off = instr.b.to_u64!
           if off != 0
@@ -345,48 +509,83 @@ module Awsm::Runtime::JIT
             a.strb_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
           end
         when .local_get_local_get_i32_add?
-          la = instr.a >> 16; lb = instr.a & 0xFFFF_u32
-          ra = local_reg(la, regalloc) || (a.ldr_w(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
-          rb = local_reg(lb, regalloc) || (a.ldr_w(Asm::X1, REG_LOCALS, lb.to_i32 * 8); Asm::X1)
-          a.add_w(Asm::X0, ra, rb)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.flush
+          la = (instr.a >> 16).to_i32; lb = (instr.a & 0xFFFF_u32).to_i32
+          ra = gpr_map[la] || (a.ldr_w(Asm::X0, REG_LOCALS, la * 8); Asm::X0)
+          rb = gpr_map[lb] || (a.ldr_w(Asm::X1, REG_LOCALS, lb * 8); Asm::X1)
+          a.add_w(REG_TOS, ra, rb)
+          tos.kind = TosKind::Gpr
         when .local_get_local_get_i32_mul?
-          la = instr.a >> 16; lb = instr.a & 0xFFFF_u32
-          ra = local_reg(la, regalloc) || (a.ldr_w(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
-          rb = local_reg(lb, regalloc) || (a.ldr_w(Asm::X1, REG_LOCALS, lb.to_i32 * 8); Asm::X1)
-          a.mul_w(Asm::X0, ra, rb)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.flush
+          la = (instr.a >> 16).to_i32; lb = (instr.a & 0xFFFF_u32).to_i32
+          ra = gpr_map[la] || (a.ldr_w(Asm::X0, REG_LOCALS, la * 8); Asm::X0)
+          rb = gpr_map[lb] || (a.ldr_w(Asm::X1, REG_LOCALS, lb * 8); Asm::X1)
+          a.mul_w(REG_TOS, ra, rb)
+          tos.kind = TosKind::Gpr
         when .local_get_local_get_f64_add?, .local_get_local_get_f64_sub?, .local_get_local_get_f64_mul?
-          la = instr.a >> 16; lb = instr.a & 0xFFFF_u32
-          ra = local_reg(la, regalloc) || (a.ldr(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
-          rb = local_reg(lb, regalloc) || (a.ldr(Asm::X1, REG_LOCALS, lb.to_i32 * 8); Asm::X1)
-          a.fmov_d_from_x(Asm::D0, ra)
-          a.fmov_d_from_x(Asm::D1, rb)
-          case instr.op
-          when .local_get_local_get_f64_add? then a.fadd_d(Asm::D0, Asm::D0, Asm::D1)
-          when .local_get_local_get_f64_sub? then a.fsub_d(Asm::D0, Asm::D0, Asm::D1)
-          else                                    a.fmul_d(Asm::D0, Asm::D0, Asm::D1)
+          tos.flush
+          la = (instr.a >> 16).to_i32; lb = (instr.a & 0xFFFF_u32).to_i32
+          da = fpr_map[la] || begin
+            if ra = gpr_map[la]
+              a.fmov_d_from_x(Asm::D0, ra)
+            else
+              a.ldr_d(Asm::D0, REG_LOCALS, la * 8)
+            end
+            Asm::D0
           end
-          a.fmov_x_from_d(Asm::X0, Asm::D0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          db = fpr_map[lb] || begin
+            if rb = gpr_map[lb]
+              a.fmov_d_from_x(Asm::D1, rb)
+            else
+              a.ldr_d(Asm::D1, REG_LOCALS, lb * 8)
+            end
+            Asm::D1
+          end
+          case instr.op
+          when .local_get_local_get_f64_add? then a.fadd_d(FPR_TOS, da, db)
+          when .local_get_local_get_f64_sub? then a.fsub_d(FPR_TOS, da, db)
+          else                                    a.fmul_d(FPR_TOS, da, db)
+          end
+          tos.kind = TosKind::Fpr
+        when .add_local_i32?
+          tos.pop_gpr(REG_TOS)
+          idx = instr.a.to_i32
+          rb = gpr_map[idx] || (a.ldr_w(Asm::X1, REG_LOCALS, idx * 8); Asm::X1)
+          a.add_w(REG_TOS, REG_TOS, rb)
+          tos.kind = TosKind::Gpr
+        when .shl_const_i32?
+          tos.pop_gpr(REG_TOS)
+          a.lsl_w_imm(REG_TOS, REG_TOS, instr.b.to_u32! & 31_u32)
+          tos.kind = TosKind::Gpr
+        when .f64_add_local?
+          tos.pop_fpr(FPR_TOS)
+          idx = instr.a.to_i32
+          db = fpr_map[idx] || begin
+            if rb = gpr_map[idx]
+              a.fmov_d_from_x(Asm::D1, rb)
+            else
+              a.ldr_d(Asm::D1, REG_LOCALS, idx * 8)
+            end
+            Asm::D1
+          end
+          a.fadd_d(FPR_TOS, FPR_TOS, db)
+          tos.kind = TosKind::Fpr
         when .drop?
-          a.sub_imm(REG_VSP, REG_VSP, 8_u32)
+          tos.drop
         when .select?
-          # Stack: [val1, val2, cond] -> pop cond (X2), pop val2 (X1), pop val1 (X0)
-          a.ldr_pre(Asm::X2, REG_VSP, -8)
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X2) # cond
+          tos.pop_gpr(Asm::X1) # val2
+          tos.pop_gpr(Asm::X0) # val1
           a.cmp_w_imm(Asm::X2, 0_u32)
-          a.csel(Asm::X0, Asm::X0, Asm::X1, Cond::NE)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.csel(REG_TOS, Asm::X0, Asm::X1, Cond::NE)
+          tos.kind = TosKind::Gpr
         when .jump?
+          tos.flush
           target_bc = instr.a.to_i32
-          # Cooperative Fiber preemption on backward branches (loops)!
           if target_bc <= bc_pc
             a.subs_imm(REG_FUEL, REG_FUEL, 1_u32)
             skip_yield = a.pos
             a.b_cond(Cond::GT, 0)
-            # Call cooperative yield helper (bl yield_stub)
             yield_patches << a.pos
             a.bl(0)
             a.patch_b_cond(skip_yield, Cond::GT, a.pos)
@@ -395,9 +594,8 @@ module Awsm::Runtime::JIT
           a.b(0)
         when .jump_if?
           target_bc = instr.a.to_i32
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X0)
           if target_bc <= bc_pc
-            # Backward conditional branch: check fuel before jumping
             skip_branch = a.pos
             a.cbz_w(Asm::X0, 0)
             a.subs_imm(REG_FUEL, REG_FUEL, 1_u32)
@@ -415,36 +613,28 @@ module Awsm::Runtime::JIT
           end
         when .jump_if_zero?
           target_bc = instr.a.to_i32
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X0)
           branch_patches << {a.pos, target_bc, :cbz_w, nil, Asm::X0}
           a.cbz_w(Asm::X0, 0)
         when .return?
+          tos.flush
           return_patches << a.pos
           a.b(0)
 
           # --- i32 arithmetic & bitwise ---
         when .i32_add?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.add_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.add_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_sub?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.sub_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.sub_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_mul?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.mul_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.mul_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_div_s?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          # Trap if divisor == 0
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           trap_patches << {a.pos, TrapCode::DivisionByZero, Cond::EQ, Asm::X1}
           a.cbz_w(Asm::X1, 0)
-          # Trap if dividend == INT32_MIN && divisor == -1
           a.mov_imm32(Asm::X2, 0x8000_0000_u32)
           a.cmp_w(Asm::X0, Asm::X2)
           skip_ovf = a.pos
@@ -454,82 +644,58 @@ module Awsm::Runtime::JIT
           trap_patches << {a.pos, TrapCode::IntegerOverflow, Cond::EQ, 0_u32}
           a.b_cond(Cond::EQ, 0)
           a.patch_b_cond(skip_ovf, Cond::NE, a.pos)
-          a.sdiv_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.sdiv_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_div_u?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           trap_patches << {a.pos, TrapCode::DivisionByZero, Cond::EQ, Asm::X1}
           a.cbz_w(Asm::X1, 0)
-          a.udiv_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.udiv_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_rem_s?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           trap_patches << {a.pos, TrapCode::DivisionByZero, Cond::EQ, Asm::X1}
           a.cbz_w(Asm::X1, 0)
           a.sdiv_w(Asm::X2, Asm::X0, Asm::X1)
-          a.msub_w(Asm::X0, Asm::X2, Asm::X1, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.msub_w(REG_TOS, Asm::X2, Asm::X1, Asm::X0); tos.kind = TosKind::Gpr
         when .i32_rem_u?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           trap_patches << {a.pos, TrapCode::DivisionByZero, Cond::EQ, Asm::X1}
           a.cbz_w(Asm::X1, 0)
           a.udiv_w(Asm::X2, Asm::X0, Asm::X1)
-          a.msub_w(Asm::X0, Asm::X2, Asm::X1, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.msub_w(REG_TOS, Asm::X2, Asm::X1, Asm::X0); tos.kind = TosKind::Gpr
         when .i32_and?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.and_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.and_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_or?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.orr_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.orr_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_xor?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.eor_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.eor_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_shl?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.lslv_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.lslv_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_shr_s?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.asrv_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.asrv_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_shr_u?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.lsrv_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.lsrv_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_rotr?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.rorv_w(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.rorv_w(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i32_clz?
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.clz_w(Asm::X0, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X0)
+          a.clz_w(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
         when .i32_ctz?
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.rbit_w(Asm::X0, Asm::X0)
-          a.clz_w(Asm::X0, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X0)
+          a.rbit_w(REG_TOS, Asm::X0)
+          a.clz_w(REG_TOS, REG_TOS); tos.kind = TosKind::Gpr
 
           # --- i32 comparisons ---
         when .i32_eqz?
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X0)
           a.cmp_w_imm(Asm::X0, 0_u32)
-          a.cset_w(Asm::X0, Cond::EQ)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.cset_w(REG_TOS, Cond::EQ); tos.kind = TosKind::Gpr
         when .i32_eq?, .i32_ne?, .i32_lt_s?, .i32_lt_u?, .i32_gt_s?, .i32_gt_u?,
              .i32_le_s?, .i32_le_u?, .i32_ge_s?, .i32_ge_u?
           cond = case instr.op
@@ -544,63 +710,42 @@ module Awsm::Runtime::JIT
                  when .i32_ge_s? then Cond::GE
                  else                 Cond::HS
                  end
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           a.cmp_w(Asm::X0, Asm::X1)
-          a.cset_w(Asm::X0, cond)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.cset_w(REG_TOS, cond); tos.kind = TosKind::Gpr
 
           # --- i64 arithmetic & comparisons ---
         when .i64_add?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.add(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.add(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i64_sub?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.sub(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.sub(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i64_mul?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.mul(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.mul(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i64_and?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.and_x(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.and_x(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i64_or?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.orr_x(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.orr_x(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i64_xor?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.eor_x(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.eor_x(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i64_shl?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.lslv(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.lslv(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i64_shr_s?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.asrv(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.asrv(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i64_shr_u?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.lsrv(Asm::X0, Asm::X0, Asm::X1)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
+          a.lsrv(REG_TOS, Asm::X0, Asm::X1); tos.kind = TosKind::Gpr
         when .i64_eqz?
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X0)
           a.cmp_imm(Asm::X0, 0_u32)
-          a.cset_w(Asm::X0, Cond::EQ)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.cset_w(REG_TOS, Cond::EQ); tos.kind = TosKind::Gpr
         when .i64_eq?, .i64_ne?, .i64_lt_s?, .i64_lt_u?, .i64_gt_s?, .i64_gt_u?,
              .i64_le_s?, .i64_le_u?, .i64_ge_s?, .i64_ge_u?
           cond = case instr.op
@@ -615,69 +760,40 @@ module Awsm::Runtime::JIT
                  when .i64_ge_s? then Cond::GE
                  else                 Cond::HS
                  end
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X1); tos.pop_gpr(Asm::X0)
           a.cmp(Asm::X0, Asm::X1)
-          a.cset_w(Asm::X0, cond)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.cset_w(REG_TOS, cond); tos.kind = TosKind::Gpr
 
           # --- Conversions ---
         when .i32_wrap_i64?
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.mov_w(Asm::X0, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X0)
+          a.mov_w(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
         when .i64_extend_i32_s?
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.sxtw(Asm::X0, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X0)
+          a.sxtw(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
         when .i64_extend_i32_u?
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.mov_w(Asm::X0, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X0)
+          a.mov_w(REG_TOS, Asm::X0); tos.kind = TosKind::Gpr
         when .f64_convert_i32_s?
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.scvtf_d_w(Asm::D0, Asm::X0)
-          a.fmov_x_from_d(Asm::X0, Asm::D0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X0)
+          a.scvtf_d_w(FPR_TOS, Asm::X0); tos.kind = TosKind::Fpr
         when .f64_convert_i32_u?
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.ucvtf_d_w(Asm::D0, Asm::X0)
-          a.fmov_x_from_d(Asm::X0, Asm::D0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_gpr(Asm::X0)
+          a.ucvtf_d_w(FPR_TOS, Asm::X0); tos.kind = TosKind::Fpr
 
-          # --- f64 arithmetic & comparisons (IEEE 754 NaN-exact) ---
+          # --- f64 arithmetic & comparisons (native FP domain, IEEE 754 NaN-exact) ---
         when .f64_add?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.fmov_d_from_x(Asm::D0, Asm::X0)
-          a.fmov_d_from_x(Asm::D1, Asm::X1)
-          a.fadd_d(Asm::D0, Asm::D0, Asm::D1)
-          a.fmov_x_from_d(Asm::X0, Asm::D0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_fpr(Asm::D1); tos.pop_fpr(Asm::D0)
+          a.fadd_d(FPR_TOS, Asm::D0, Asm::D1); tos.kind = TosKind::Fpr
         when .f64_sub?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.fmov_d_from_x(Asm::D0, Asm::X0)
-          a.fmov_d_from_x(Asm::D1, Asm::X1)
-          a.fsub_d(Asm::D0, Asm::D0, Asm::D1)
-          a.fmov_x_from_d(Asm::X0, Asm::D0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_fpr(Asm::D1); tos.pop_fpr(Asm::D0)
+          a.fsub_d(FPR_TOS, Asm::D0, Asm::D1); tos.kind = TosKind::Fpr
         when .f64_mul?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.fmov_d_from_x(Asm::D0, Asm::X0)
-          a.fmov_d_from_x(Asm::D1, Asm::X1)
-          a.fmul_d(Asm::D0, Asm::D0, Asm::D1)
-          a.fmov_x_from_d(Asm::X0, Asm::D0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_fpr(Asm::D1); tos.pop_fpr(Asm::D0)
+          a.fmul_d(FPR_TOS, Asm::D0, Asm::D1); tos.kind = TosKind::Fpr
         when .f64_div?
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.fmov_d_from_x(Asm::D0, Asm::X0)
-          a.fmov_d_from_x(Asm::D1, Asm::X1)
-          a.fdiv_d(Asm::D0, Asm::D0, Asm::D1)
-          a.fmov_x_from_d(Asm::X0, Asm::D0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          tos.pop_fpr(Asm::D1); tos.pop_fpr(Asm::D0)
+          a.fdiv_d(FPR_TOS, Asm::D0, Asm::D1); tos.kind = TosKind::Fpr
         when .f64_eq?, .f64_ne?, .f64_lt?, .f64_gt?, .f64_le?, .f64_ge?
           cond = case instr.op
                  when .f64_eq? then Cond::EQ
@@ -687,33 +803,29 @@ module Awsm::Runtime::JIT
                  when .f64_le? then Cond::LS
                  else               Cond::GE
                  end
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.fmov_d_from_x(Asm::D0, Asm::X0)
-          a.fmov_d_from_x(Asm::D1, Asm::X1)
+          tos.pop_fpr(Asm::D1); tos.pop_fpr(Asm::D0)
           a.fcmp_d(Asm::D0, Asm::D1)
-          a.cset_w(Asm::X0, cond)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.cset_w(REG_TOS, cond); tos.kind = TosKind::Gpr
 
           # --- Sandboxed Linear Memory Load/Store (bounds-checked before every access!) ---
         when .i32_load?
           offset = instr.b.unsafe_as(UInt64)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
-          a.mov_w(Asm::X0, Asm::X0) # zero-extend u32 base -> u64
+          tos.pop_gpr(Asm::X0)
+          a.mov_w(Asm::X0, Asm::X0)
           if offset != 0
             a.mov_imm64(Asm::X2, offset)
             a.add(Asm::X0, Asm::X0, Asm::X2)
           end
-          a.add_imm(Asm::X2, Asm::X0, 4_u32) # end_addr = eff_addr + 4
-          a.cmp(Asm::X2, REG_MEM_SIZE)       # unsigned compare end_addr > mem_size
+          a.add_imm(Asm::X2, Asm::X0, 4_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
-          a.ldr_w_reg(Asm::X0, REG_MEM_BASE, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.ldr_w_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          tos.kind = TosKind::Gpr
         when .i32_store?
           offset = instr.b.unsafe_as(UInt64)
-          a.ldr_pre(Asm::X1, REG_VSP, -8) # value
-          a.ldr_pre(Asm::X0, REG_VSP, -8) # base
+          tos.pop_gpr(Asm::X1) # value
+          tos.pop_gpr(Asm::X0) # base
           a.mov_w(Asm::X0, Asm::X0)
           if offset != 0
             a.mov_imm64(Asm::X2, offset)
@@ -726,7 +838,7 @@ module Awsm::Runtime::JIT
           a.str_w_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
         when .i64_load?
           offset = instr.b.unsafe_as(UInt64)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X0)
           a.mov_w(Asm::X0, Asm::X0)
           if offset != 0
             a.mov_imm64(Asm::X2, offset)
@@ -736,12 +848,12 @@ module Awsm::Runtime::JIT
           a.cmp(Asm::X2, REG_MEM_SIZE)
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
-          a.ldr_reg(Asm::X0, REG_MEM_BASE, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.ldr_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          tos.kind = TosKind::Gpr
         when .i64_store?
           offset = instr.b.unsafe_as(UInt64)
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X1)
+          tos.pop_gpr(Asm::X0)
           a.mov_w(Asm::X0, Asm::X0)
           if offset != 0
             a.mov_imm64(Asm::X2, offset)
@@ -754,7 +866,7 @@ module Awsm::Runtime::JIT
           a.str_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
         when .i32_load8_u?
           offset = instr.b.unsafe_as(UInt64)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X0)
           a.mov_w(Asm::X0, Asm::X0)
           if offset != 0
             a.mov_imm64(Asm::X2, offset)
@@ -764,12 +876,12 @@ module Awsm::Runtime::JIT
           a.cmp(Asm::X2, REG_MEM_SIZE)
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
-          a.ldrb_reg(Asm::X0, REG_MEM_BASE, Asm::X0)
-          a.str_post(Asm::X0, REG_VSP, 8)
+          a.ldrb_reg(REG_TOS, REG_MEM_BASE, Asm::X0)
+          tos.kind = TosKind::Gpr
         when .i32_store8?
           offset = instr.b.unsafe_as(UInt64)
-          a.ldr_pre(Asm::X1, REG_VSP, -8)
-          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          tos.pop_gpr(Asm::X1)
+          tos.pop_gpr(Asm::X0)
           a.mov_w(Asm::X0, Asm::X0)
           if offset != 0
             a.mov_imm64(Asm::X2, offset)
@@ -781,71 +893,152 @@ module Awsm::Runtime::JIT
           a.b_cond(Cond::HI, 0)
           a.strb_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
 
-          # --- Direct Self-Recursion (native `bl`, zero allocations, stack-depth guarded!) ---
+          # --- Direct Calls (Self-Recursion & Cross-Function Native JIT Calls!) ---
         when .call?
-          return nil unless self_func_idx && instr.a == self_func_idx
-          frame_bytes = (compiled.local_count * 8).to_u32
-          # Check call depth limit
-          a.cmp(REG_DEPTH, REG_MAX_DEPTH)
-          trap_patches << {a.pos, TrapCode::CallStackOverflow, Cond::GE, 0_u32}
-          a.b_cond(Cond::GE, 0)
-          a.add_imm(REG_DEPTH, REG_DEPTH, 1_u32)
+          tos.flush
+          frame_bytes = (effective.local_count * 8).to_u32
+          if self_func_idx && instr.a == self_func_idx
+            # Fast self-recursion: native `bl body_start`
+            a.cmp(REG_DEPTH, REG_MAX_DEPTH)
+            trap_patches << {a.pos, TrapCode::CallStackOverflow, Cond::GE, 0_u32}
+            a.b_cond(Cond::GE, 0)
+            a.add_imm(REG_DEPTH, REG_DEPTH, 1_u32)
 
-          # Cooperative fuel check on recursive calls
-          a.subs_imm(REG_FUEL, REG_FUEL, 1_u32)
-          skip_yield = a.pos
-          a.b_cond(Cond::GT, 0)
-          yield_patches << a.pos
-          a.bl(0)
-          a.patch_b_cond(skip_yield, Cond::GT, a.pos)
+            a.subs_imm(REG_FUEL, REG_FUEL, 1_u32)
+            skip_yield = a.pos
+            a.b_cond(Cond::GT, 0)
+            yield_patches << a.pos
+            a.bl(0)
+            a.patch_b_cond(skip_yield, Cond::GT, a.pos)
 
-          # Spill caller's register-allocated locals into caller's locals frame
-          num_reg_locals.times do |li|
-            a.str(local_reg(li.to_u32, true).not_nil!, REG_LOCALS, li * 8)
-          end
+            # Spill caller's register-allocated GPR & FPR locals into caller's locals frame
+            effective.local_count.times do |li|
+              if r = gpr_map[li]
+                a.str(r, REG_LOCALS, li * 8)
+              elsif d = fpr_map[li]
+                a.str_d(d, REG_LOCALS, li * 8)
+              end
+            end
 
-          # Advance locals pointer to callee frame
-          a.add_imm(REG_LOCALS, REG_LOCALS, frame_bytes) if frame_bytes > 0
-          # Pop params in reverse order into callee locals[param_count - 1 .. 0]
-          (effective.param_count - 1).downto(0) do |pi|
-            if r = local_reg(pi.to_u32, regalloc)
-              a.ldr_pre(r, REG_VSP, -8)
+            a.add_imm(REG_LOCALS, REG_LOCALS, frame_bytes) if frame_bytes > 0
+            (effective.param_count - 1).downto(0) do |pi|
+              if r = gpr_map[pi]
+                a.ldr_pre(r, REG_VSP, -8)
+              elsif d = fpr_map[pi]
+                a.ldr_d_pre(d, REG_VSP, -8)
+              else
+                a.ldr_pre(Asm::X0, REG_VSP, -8)
+                a.str(Asm::X0, REG_LOCALS, pi * 8)
+              end
+            end
+            (effective.param_count...effective.local_count).each do |li|
+              if r = gpr_map[li]
+                a.movz(r, 0_u32, 0_u32)
+              elsif d = fpr_map[li]
+                a.fmov_d_from_x(d, Asm::XZR)
+              else
+                a.str(Asm::XZR, REG_LOCALS, li * 8)
+              end
+            end
+
+            a.bl(body_start - a.pos)
+
+            a.sub_imm(REG_LOCALS, REG_LOCALS, frame_bytes) if frame_bytes > 0
+            effective.local_count.times do |li|
+              if r = gpr_map[li]
+                a.ldr(r, REG_LOCALS, li * 8)
+              elsif d = fpr_map[li]
+                a.ldr_d(d, REG_LOCALS, li * 8)
+              end
+            end
+            a.sub_imm(REG_DEPTH, REG_DEPTH, 1_u32)
+
+            a.ldr_w(Asm::X0, REG_CTX, OFF_TRAP_CODE)
+            skip_trap = a.pos
+            a.cbz_w(Asm::X0, 0)
+            return_patches << a.pos
+            a.b(0)
+            a.patch_cbz_w(skip_trap, Asm::X0, a.pos)
+          elsif module_func_sigs && instr.a < module_func_sigs.size
+            # Cross-function native JIT call via JitContext#func_table[fidx]
+            callee_params, callee_locals = module_func_sigs[instr.a]
+            return nil if callee_params < 0 || callee_locals > 256
+
+            a.cmp(REG_DEPTH, REG_MAX_DEPTH)
+            trap_patches << {a.pos, TrapCode::CallStackOverflow, Cond::GE, 0_u32}
+            a.b_cond(Cond::GE, 0)
+            a.add_imm(REG_DEPTH, REG_DEPTH, 1_u32)
+
+            a.subs_imm(REG_FUEL, REG_FUEL, 1_u32)
+            skip_yield = a.pos
+            a.b_cond(Cond::GT, 0)
+            yield_patches << a.pos
+            a.bl(0)
+            a.patch_b_cond(skip_yield, Cond::GT, a.pos)
+
+            # Spill caller-saved GPR locals (X6..X15); callee preserves X19..X28 & D8..D15!
+            effective.local_count.times do |li|
+              if r = gpr_map[li]
+                a.str(r, REG_LOCALS, li * 8) if r != Asm::X27 && r != Asm::X28
+              end
+            end
+
+            # Populate callee locals frame at X2 = REG_LOCALS + frame_bytes
+            if frame_bytes > 0
+              a.add_imm(Asm::X2, REG_LOCALS, frame_bytes)
             else
+              a.mov(Asm::X2, REG_LOCALS)
+            end
+            (callee_params - 1).downto(0) do |pi|
               a.ldr_pre(Asm::X0, REG_VSP, -8)
-              a.str(Asm::X0, REG_LOCALS, pi * 8)
+              a.str(Asm::X0, Asm::X2, pi * 8)
             end
-          end
-          # Zero extra locals
-          (effective.param_count...effective.local_count).each do |li|
-            if r = local_reg(li.to_u32, regalloc)
-              a.movz(r, 0_u32, 0_u32)
-            else
-              a.str(Asm::XZR, REG_LOCALS, li * 8)
+            (callee_params...callee_locals).each do |li|
+              a.str(Asm::XZR, Asm::X2, li * 8)
             end
+
+            # Sync JitContext for callee
+            a.str(REG_VSP, REG_CTX, OFF_STACK_PTR)
+            a.str(Asm::X2, REG_CTX, OFF_LOCALS_PTR)
+            a.str(REG_FUEL, REG_CTX, OFF_FUEL)
+            a.str_w(REG_DEPTH, REG_CTX, OFF_CALL_DEPTH)
+
+            # Load target entry = ctx->func_table[instr.a] and invoke target(REG_CTX)
+            a.ldr(Asm::X1, REG_CTX, OFF_FUNC_TABLE)
+            a.mov_imm32(Asm::X2, instr.a * 8_u32)
+            a.ldr_reg(Asm::X1, Asm::X1, Asm::X2)
+            a.mov(Asm::X0, REG_CTX)
+            a.blr(Asm::X1)
+
+            # Restore caller state from JitContext
+            a.ldr(REG_VSP, REG_CTX, OFF_STACK_PTR)
+            a.ldr(REG_FUEL, REG_CTX, OFF_FUEL)
+            a.str(REG_LOCALS, REG_CTX, OFF_LOCALS_PTR)
+            a.sub_imm(REG_DEPTH, REG_DEPTH, 1_u32)
+            a.str_w(REG_DEPTH, REG_CTX, OFF_CALL_DEPTH)
+
+            # Reload caller-saved GPR locals (X6..X15)
+            effective.local_count.times do |li|
+              if r = gpr_map[li]
+                a.ldr(r, REG_LOCALS, li * 8) if r != Asm::X27 && r != Asm::X28
+              end
+            end
+
+            # Propagate trap if callee trapped
+            a.ldr_w(Asm::X0, REG_CTX, OFF_TRAP_CODE)
+            skip_trap = a.pos
+            a.cbz_w(Asm::X0, 0)
+            return_patches << a.pos
+            a.b(0)
+            a.patch_cbz_w(skip_trap, Asm::X0, a.pos)
+          else
+            return nil
           end
-
-          # Native ARM64 `bl body_start`
-          a.bl(body_start - a.pos)
-
-          # Restore locals pointer, caller's register-allocated locals & call depth
-          a.sub_imm(REG_LOCALS, REG_LOCALS, frame_bytes) if frame_bytes > 0
-          num_reg_locals.times do |li|
-            a.ldr(local_reg(li.to_u32, true).not_nil!, REG_LOCALS, li * 8)
-          end
-          a.sub_imm(REG_DEPTH, REG_DEPTH, 1_u32)
-
-          # Propagate trap if callee trapped
-          a.ldr_w(Asm::X0, REG_CTX, OFF_TRAP_CODE)
-          skip_trap = a.pos
-          a.cbz_w(Asm::X0, 0)
-          return_patches << a.pos
-          a.b(0)
-          a.patch_cbz_w(skip_trap, Asm::X0, a.pos)
 
           # --- Direct Self Tail-Call (O(1) stack space, native `b`, cooperative yield!) ---
         when .return_call?
           return nil unless self_func_idx && instr.a == self_func_idx
-          # Cooperative fuel check so infinite tail recursion still yields to Crystal Fibers!
+          tos.flush
           a.subs_imm(REG_FUEL, REG_FUEL, 1_u32)
           skip_yield = a.pos
           a.b_cond(Cond::GT, 0)
@@ -853,29 +1046,32 @@ module Awsm::Runtime::JIT
           a.bl(0)
           a.patch_b_cond(skip_yield, Cond::GT, a.pos)
 
-          # Pop params directly into the SAME locals frame (O(1) stack!)
           (effective.param_count - 1).downto(0) do |pi|
-            if r = local_reg(pi.to_u32, regalloc)
+            if r = gpr_map[pi]
               a.ldr_pre(r, REG_VSP, -8)
+            elsif d = fpr_map[pi]
+              a.ldr_d_pre(d, REG_VSP, -8)
             else
               a.ldr_pre(Asm::X0, REG_VSP, -8)
               a.str(Asm::X0, REG_LOCALS, pi * 8)
             end
           end
           (effective.param_count...effective.local_count).each do |li|
-            if r = local_reg(li.to_u32, regalloc)
+            if r = gpr_map[li]
               a.movz(r, 0_u32, 0_u32)
+            elsif d = fpr_map[li]
+              a.fmov_d_from_x(d, Asm::XZR)
             else
               a.str(Asm::XZR, REG_LOCALS, li * 8)
             end
           end
           a.b(body_tail_entry - a.pos)
         else
-          # Any instruction not lowered by JIT -> fall back cleanly to FlatVM!
           return nil
         end
       end
 
+      tos.flush
       pc_to_native[ops.size] = a.pos
 
       # --- Internal Epilogue (shared return target) ---
@@ -884,7 +1080,7 @@ module Awsm::Runtime::JIT
       a.ret
 
       # --- Cooperative Fiber Yield Helper Stub ---
-      # Called via `bl` when fuel <= 0; preserves X6..X15 (reg-allocated locals 2..11) and X19..X28!
+      # Called via `bl` when fuel <= 0; preserves X6..X15 (caller-saved locals) and X19..X28/D8..D15 (callee-saved)!
       yield_stub_pos = a.pos
       a.stp_pre(Asm::FP, Asm::LR, Asm::SP, -96)
       a.stp(Asm::X6, Asm::X7, Asm::SP, 16)
@@ -935,17 +1131,20 @@ module Awsm::Runtime::JIT
       end
 
       trap_patches.each do |asm_idx, code, cond, reg|
-        target_native = trap_targets[code]
+        target = trap_targets[code]
         if cond.nil?
-          a.patch_b(asm_idx, target_native)
-        elsif reg != 0_u32 && cond == Cond::EQ
-          a.patch_cbz_w(asm_idx, reg, target_native)
+          a.patch_b(asm_idx, target)
+        elsif reg != 0_u32
+          a.patch_cbz_w(asm_idx, reg, target)
         else
-          a.patch_b_cond(asm_idx, cond, target_native)
+          a.patch_b_cond(asm_idx, cond, target)
         end
       end
 
-      buffer = ExecutableBuffer.new(a.to_slice)
+      code_slice = a.to_slice
+      raw_bytes = Pointer(UInt8).new(code_slice.to_unsafe.address).to_slice(code_slice.size * 4)
+      buffer = ExecutableBuffer.new(raw_bytes)
+
       CompiledJitFunction.new(
         buffer: buffer,
         param_count: compiled.param_count,

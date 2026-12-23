@@ -65,11 +65,16 @@ module Awsm::Runtime::JIT
       {% end %}
     end
 
-    def self.compile(compiled : CompiledFunction, self_func_idx : UInt32? = nil, tier : Tier = Tier::Baseline) : CompiledJitFunction?
+    def self.compile(
+      compiled : CompiledFunction,
+      self_func_idx : UInt32? = nil,
+      tier : Tier = Tier::Baseline,
+      module_func_sigs : Array({Int32, Int32})? = nil,
+    ) : CompiledJitFunction?
       {% if flag?(:aarch64) %}
-        AArch64Compiler.compile(compiled, self_func_idx, tier)
+        AArch64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs)
       {% elsif flag?(:x86_64) %}
-        X86_64Compiler.compile(compiled, self_func_idx, tier)
+        X86_64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs)
       {% else %}
         nil
       {% end %}
@@ -85,6 +90,8 @@ module Awsm::Runtime::JIT
       mem_size : UInt64 = 0_u64,
       max_call_depth : Int32 = 1024,
       config : JitConfig = JitConfig.default,
+      func_table : Pointer(Pointer(Void)) = Pointer(Pointer(Void)).null,
+      func_table_size : UInt32 = 0_u32,
     ) : Array(Value)
       scratch, pooled = acquire_scratch
       stack = scratch.stack
@@ -111,7 +118,9 @@ module Awsm::Runtime::JIT
           fuel: config.fuel_slice,
           trap_code: 0,
           call_depth: 0,
-          max_call_depth: max_call_depth
+          max_call_depth: max_call_depth,
+          func_table: func_table,
+          func_table_size: func_table_size
         )
 
         # Invoke native machine code (AArch64 or x86_64) on the current Crystal Fiber stack!
@@ -167,6 +176,8 @@ module Awsm::Runtime::JIT
       mem_size : UInt64 = 0_u64,
       max_call_depth : Int32 = 1024,
       config : JitConfig = JitConfig.default,
+      func_table : Pointer(Pointer(Void)) = Pointer(Pointer(Void)).null,
+      func_table_size : UInt32 = 0_u32,
     ) : Int32
       scratch, pooled = acquire_scratch
       stack = scratch.stack
@@ -189,7 +200,9 @@ module Awsm::Runtime::JIT
           fuel: config.fuel_slice,
           trap_code: 0,
           call_depth: 0,
-          max_call_depth: max_call_depth
+          max_call_depth: max_call_depth,
+          func_table: func_table,
+          func_table_size: func_table_size
         )
         jit_fn.entry.call(pointerof(ctx))
         if ctx.trap_code != 0

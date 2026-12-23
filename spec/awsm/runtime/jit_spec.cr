@@ -148,6 +148,68 @@ describe "Multi-Tier Sandboxed Fiber-Cooperative JIT (AArch64 & x86_64)" do
           inst.call("byte_rw", [Awsm::Runtime::Value.i32(65536), Awsm::Runtime::Value.i32(1)])
         end
       end
+
+      it "lowers cross-function direct calls, mutual recursion, and trap propagation natively" do
+        wat = <<-WAT
+        (module
+          (func $mix (param $x i32) (param $y i32) (result i32)
+            (i32.xor (i32.mul (local.get $x) (i32.const 31)) (local.get $y))
+          )
+          (func (export "loop_calls") (param $n i32) (result i32)
+            (local $i i32)
+            (local $acc i32)
+            (block $done
+              (loop $loop
+                (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                (local.set $acc (call $mix (local.get $acc) (local.get $i)))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $loop)
+              )
+            )
+            (local.get $acc)
+          )
+          (func $is_even (export "is_even") (param $n i32) (result i32)
+            (if (result i32) (i32.eqz (local.get $n))
+              (then (i32.const 1))
+              (else (call $is_odd (i32.sub (local.get $n) (i32.const 1))))
+            )
+          )
+          (func $is_odd (export "is_odd") (param $n i32) (result i32)
+            (if (result i32) (i32.eqz (local.get $n))
+              (then (i32.const 0))
+              (else (call $is_even (i32.sub (local.get $n) (i32.const 1))))
+            )
+          )
+          (func $div_zero (param $x i32) (result i32)
+            (i32.div_s (local.get $x) (i32.const 0))
+          )
+          (func (export "call_trap") (param $x i32) (result i32)
+            (i32.add (call $div_zero (local.get $x)) (i32.const 1))
+          )
+        )
+        WAT
+        mod = Awsm::Script::Parser.parse(wat).commands.first.as(Awsm::Script::ModuleCommand).ast_module.not_nil!
+        limits = Awsm::Runtime::ExecutionLimits.new(max_call_depth: 64_u32)
+        inst = Awsm::Runtime::ModuleInstance.new(Awsm::Runtime::Store.new, mod, Awsm::Runtime::Linker.new, limits)
+
+        expected = 0_u32
+        1000_u32.times { |i| expected = (expected &* 31_u32) ^ i }
+
+        # Call 3x so cross-function JIT table is initialized & executed natively
+        3.times do
+          inst.call("loop_calls", [Awsm::Runtime::Value.i32(1000)])[0].as_i32.should eq(expected.unsafe_as(Int32))
+          inst.call("is_even", [Awsm::Runtime::Value.i32(20)])[0].as_i32.should eq(1)
+          inst.call("is_even", [Awsm::Runtime::Value.i32(21)])[0].as_i32.should eq(0)
+          inst.call("is_odd", [Awsm::Runtime::Value.i32(21)])[0].as_i32.should eq(1)
+        end
+
+        expect_raises(Awsm::Error::DivisionByZero) do
+          inst.call("call_trap", [Awsm::Runtime::Value.i32(10)])
+        end
+        expect_raises(Awsm::Error::CallStackLimitExceeded) do
+          inst.call("is_even", [Awsm::Runtime::Value.i32(200)])
+        end
+      end
     end
 
     describe "Sandbox Isolation Guarantees" do

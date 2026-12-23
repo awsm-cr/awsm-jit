@@ -16,16 +16,19 @@ module Awsm::Runtime::JIT
   # (`X0` on AArch64, `RDI` on System V AMD64 x86_64) to JIT-compiled functions.
   # Field offsets are fixed and referenced directly by emitted machine code.
   struct JitContext
-    property mem_base : Pointer(UInt8)    # offset 0
-    property mem_size : UInt64            # offset 8
-    property stack_ptr : Pointer(UInt64)  # offset 16
-    property locals_ptr : Pointer(UInt64) # offset 24
-    property yield_fn : Pointer(Void)     # offset 32
-    property fuel : Int64                 # offset 40
-    property trap_code : Int32            # offset 48
-    property call_depth : Int32           # offset 52
-    property max_call_depth : Int32       # offset 56
-    property _pad : Int32 = 0             # offset 60 (64-byte aligned)
+    property mem_base : Pointer(UInt8)           # offset 0
+    property mem_size : UInt64                   # offset 8
+    property stack_ptr : Pointer(UInt64)         # offset 16
+    property locals_ptr : Pointer(UInt64)        # offset 24
+    property yield_fn : Pointer(Void)            # offset 32
+    property fuel : Int64                        # offset 40
+    property trap_code : Int32                   # offset 48
+    property call_depth : Int32                  # offset 52
+    property max_call_depth : Int32              # offset 56
+    property _pad : Int32 = 0                    # offset 60
+    property func_table : Pointer(Pointer(Void)) # offset 64
+    property func_table_size : UInt32            # offset 72
+    property _pad2 : UInt32 = 0_u32              # offset 76 (80-byte aligned)
 
     def initialize(
       @mem_base : Pointer(UInt8),
@@ -37,6 +40,8 @@ module Awsm::Runtime::JIT
       @trap_code : Int32 = 0,
       @call_depth : Int32 = 0,
       @max_call_depth : Int32 = 1024,
+      @func_table : Pointer(Pointer(Void)) = Pointer(Pointer(Void)).null,
+      @func_table_size : UInt32 = 0_u32,
     )
     end
   end

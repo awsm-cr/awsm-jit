@@ -250,6 +250,33 @@ module Awsm::Runtime::JIT
             i += 2
             next
           end
+
+          # LocalGet(x); I32Add -> AddLocalI32(x)
+          if o0.op.local_get? && o1.op.i32_add?
+            result << FlatOp.new(FlatOpKind::AddLocalI32, o0.a, 0_i64)
+            old_to_new.unsafe_put(i + 1, result.size)
+            changed = true
+            i += 2
+            next
+          end
+
+          # LocalGet(x); F64Add -> F64AddLocal(x)
+          if o0.op.local_get? && o1.op.f64_add?
+            result << FlatOp.new(FlatOpKind::F64AddLocal, o0.a, 0_i64)
+            old_to_new.unsafe_put(i + 1, result.size)
+            changed = true
+            i += 2
+            next
+          end
+
+          # Const64(k); I32Shl -> ShlConstI32(k & 31)
+          if o0.op.const64? && o1.op.i32_shl?
+            result << FlatOp.new(FlatOpKind::ShlConstI32, 0_u32, (o0.b & 31_i64))
+            old_to_new.unsafe_put(i + 1, result.size)
+            changed = true
+            i += 2
+            next
+          end
           if o0.op.const64? && o0.b == 0 && (o1.op.i32_add? || o1.op.i32_sub? || o1.op.i32_or? || o1.op.i32_xor? ||
              o1.op.i64_add? || o1.op.i64_sub? || o1.op.i64_or? || o1.op.i64_xor?)
             old_to_new.unsafe_put(i + 1, result.size)
@@ -293,7 +320,8 @@ module Awsm::Runtime::JIT
         param_count: compiled.param_count,
         local_count: compiled.local_count,
         result_count: compiled.result_count,
-        result_types: compiled.result_types
+        result_types: compiled.result_types,
+        local_types: compiled.local_types
       )
     end
   end
