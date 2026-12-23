@@ -79,6 +79,75 @@ describe "Multi-Tier Sandboxed Fiber-Cooperative JIT (AArch64 & x86_64)" do
           inst.call("mem_rw", [Awsm::Runtime::Value.i32(128), Awsm::Runtime::Value.i32(0x12345678)])[0].as_i32.should eq(0x12345678)
         end
       end
+
+      it "executes byte memory, IEEE 754 f64 arithmetic/comparisons/conversions, and 12-local regalloc natively" do
+        wat = <<-WAT
+        (module
+          (memory 1)
+          (func (export "byte_rw") (param $addr i32) (param $val i32) (result i32)
+            (i32.store8 (local.get $addr) (local.get $val))
+            (i32.load8_u (local.get $addr))
+          )
+          (func (export "f64_ops") (param $a i32) (param $b i32) (result f64)
+            (local $fa f64)
+            (local $fb f64)
+            (local.set $fa (f64.convert_i32_s (local.get $a)))
+            (local.set $fb (f64.convert_i32_u (local.get $b)))
+            (f64.div (f64.sub (f64.mul (local.get $fa) (local.get $fb)) (f64.const 1.5)) (f64.add (local.get $fb) (f64.const 0.5)))
+          )
+          (func (export "f64_cmp_nan") (param $x f64) (param $y f64) (result i32)
+            ;; Bitmask of (eq, ne, lt, gt, le, ge)
+            (i32.or
+              (i32.or
+                (i32.or (f64.eq (local.get $x) (local.get $y))
+                        (i32.shl (f64.ne (local.get $x) (local.get $y)) (i32.const 1)))
+                (i32.or (i32.shl (f64.lt (local.get $x) (local.get $y)) (i32.const 2))
+                        (i32.shl (f64.gt (local.get $x) (local.get $y)) (i32.const 3))))
+              (i32.or (i32.shl (f64.le (local.get $x) (local.get $y)) (i32.const 4))
+                      (i32.shl (f64.ge (local.get $x) (local.get $y)) (i32.const 5))))
+          )
+          (func (export "sum12") (param $n i32) (result i32)
+            (local $l1 i32) (local $l2 i32) (local $l3 i32) (local $l4 i32)
+            (local $l5 i32) (local $l6 i32) (local $l7 i32) (local $l8 i32)
+            (local $l9 i32) (local $l10 i32) (local $l11 i32)
+            (local.set $l1 (local.get $n))
+            (local.set $l2 (i32.add (local.get $l1) (i32.const 1)))
+            (local.set $l3 (i32.add (local.get $l2) (i32.const 1)))
+            (local.set $l4 (i32.add (local.get $l3) (i32.const 1)))
+            (local.set $l5 (i32.add (local.get $l4) (i32.const 1)))
+            (local.set $l6 (i32.add (local.get $l5) (i32.const 1)))
+            (local.set $l7 (i32.add (local.get $l6) (i32.const 1)))
+            (local.set $l8 (i32.add (local.get $l7) (i32.const 1)))
+            (local.set $l9 (i32.add (local.get $l8) (i32.const 1)))
+            (local.set $l10 (i32.add (local.get $l9) (i32.const 1)))
+            (local.set $l11 (i32.add (local.get $l10) (i32.const 1)))
+            (i32.add (local.get $l1) (local.get $l11))
+          )
+        )
+        WAT
+        mod = Awsm::Script::Parser.parse(wat).commands.first.as(Awsm::Script::ModuleCommand).ast_module.not_nil!
+        inst = Awsm::Runtime::ModuleInstance.new(
+          Awsm::Runtime::Store.new, mod, Awsm::Runtime::Linker.new, Awsm::Runtime::ExecutionLimits.unlimited
+        )
+
+        # Call 3x so both Baseline and Optimized tiers execute natively
+        3.times do
+          inst.call("byte_rw", [Awsm::Runtime::Value.i32(10), Awsm::Runtime::Value.i32(0x1AB)])[0].as_i32.should eq(0xAB)
+          inst.call("f64_ops", [Awsm::Runtime::Value.i32(-3), Awsm::Runtime::Value.i32(4)])[0].as_f64.should be_close((-12.0 - 1.5) / 4.5, 1e-12)
+          # NaN: only `ne` (bit 1 = 2) must be true!
+          inst.call("f64_cmp_nan", [Awsm::Runtime::Value.f64(Float64::NAN), Awsm::Runtime::Value.f64(1.0)])[0].as_i32.should eq(0b000010)
+          # 1.0 < 2.0: ne(2) | lt(4) | le(16) = 22
+          inst.call("f64_cmp_nan", [Awsm::Runtime::Value.f64(1.0), Awsm::Runtime::Value.f64(2.0)])[0].as_i32.should eq(0b010110)
+          # 2.0 == 2.0: eq(1) | le(16) | ge(32) = 49
+          inst.call("f64_cmp_nan", [Awsm::Runtime::Value.f64(2.0), Awsm::Runtime::Value.f64(2.0)])[0].as_i32.should eq(0b110001)
+          # 12 locals all preserved in hardware registers
+          inst.call("sum12", [Awsm::Runtime::Value.i32(5)])[0].as_i32.should eq(20)
+        end
+
+        expect_raises(Awsm::Error::MemoryAccessOutOfBounds) do
+          inst.call("byte_rw", [Awsm::Runtime::Value.i32(65536), Awsm::Runtime::Value.i32(1)])
+        end
+      end
     end
 
     describe "Sandbox Isolation Guarantees" do

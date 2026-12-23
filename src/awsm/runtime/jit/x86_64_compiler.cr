@@ -211,6 +211,13 @@ module Awsm::Runtime::JIT
           rb = local_reg(lb, regalloc) || (a.mov_load32(Asm::RCX, REG_LOCALS, lb.to_i32 * 8); Asm::RCX)
           a.cmp_w(ra, rb)
           branch_patches << {a.jcc_rel32(Cond::AE, 0), target_bc}
+        when .branch_local_ge_u_imm?
+          la = instr.a & 0xFFFF_u32
+          imm = (instr.a >> 16).to_i32
+          target_bc = instr.b.to_i32
+          ra = local_reg(la, regalloc) || (a.mov_load32(Asm::RAX, REG_LOCALS, la.to_i32 * 8); Asm::RAX)
+          a.cmp_w_imm(ra, imm)
+          branch_patches << {a.jcc_rel32(Cond::AE, 0), target_bc}
         when .branch_local_lt_s_imm_zero?
           la = instr.a & 0xFFFF_u32
           imm = (instr.a >> 16).to_i32
@@ -277,6 +284,81 @@ module Awsm::Runtime::JIT
           trap_patches << {a.jcc_rel32(Cond::A, 0), TrapCode::OutOfBoundsMemory}
           rv = local_reg(val_i, regalloc) || (a.mov_load32(Asm::RCX, REG_LOCALS, val_i.to_i32 * 8); Asm::RCX)
           a.mov_store32_idx(REG_MEM_BASE, Asm::RAX, rv)
+        when .local_get_i32_load8_u?
+          if r = local_reg(instr.a, regalloc)
+            a.mov_w(Asm::RAX, r)
+          else
+            a.mov_load32(Asm::RAX, REG_LOCALS, instr.a.to_i32 * 8)
+          end
+          off = instr.b.to_u64!
+          if off != 0
+            a.mov_imm64(Asm::RCX, off)
+            a.add(Asm::RAX, Asm::RCX)
+          end
+          a.mov(Asm::RDX, Asm::RAX)
+          a.add_imm(Asm::RDX, 1)
+          a.mov_load64(Asm::RCX, REG_CTX, OFF_MEM_SIZE)
+          a.cmp(Asm::RDX, Asm::RCX)
+          trap_patches << {a.jcc_rel32(Cond::A, 0), TrapCode::OutOfBoundsMemory}
+          a.movzx_load8_idx(Asm::RAX, REG_MEM_BASE, Asm::RAX)
+          a.mov_store64(REG_VSP, 0, Asm::RAX)
+          a.add_imm(REG_VSP, 8)
+        when .local_get_const_i32_store8?
+          addr_i = instr.a & 0xFFFF_u32
+          val8 = (instr.a >> 16) & 0xFF_u32
+          if ra = local_reg(addr_i, regalloc)
+            a.mov_w(Asm::RAX, ra)
+          else
+            a.mov_load32(Asm::RAX, REG_LOCALS, addr_i.to_i32 * 8)
+          end
+          off = instr.b.to_u64!
+          if off != 0
+            a.mov_imm64(Asm::RCX, off)
+            a.add(Asm::RAX, Asm::RCX)
+          end
+          a.mov(Asm::RDX, Asm::RAX)
+          a.add_imm(Asm::RDX, 1)
+          a.mov_load64(Asm::RCX, REG_CTX, OFF_MEM_SIZE)
+          a.cmp(Asm::RDX, Asm::RCX)
+          trap_patches << {a.jcc_rel32(Cond::A, 0), TrapCode::OutOfBoundsMemory}
+          a.mov_imm32(Asm::RCX, val8)
+          a.mov_store8_idx(REG_MEM_BASE, Asm::RAX, Asm::RCX)
+        when .local_get_local_get_i32_add?
+          la = instr.a >> 16; lb = instr.a & 0xFFFF_u32
+          if ra = local_reg(la, regalloc)
+            a.mov_w(Asm::RAX, ra)
+          else
+            a.mov_load32(Asm::RAX, REG_LOCALS, la.to_i32 * 8)
+          end
+          rb = local_reg(lb, regalloc) || (a.mov_load32(Asm::RCX, REG_LOCALS, lb.to_i32 * 8); Asm::RCX)
+          a.add_w(Asm::RAX, rb)
+          a.mov_store64(REG_VSP, 0, Asm::RAX)
+          a.add_imm(REG_VSP, 8)
+        when .local_get_local_get_i32_mul?
+          la = instr.a >> 16; lb = instr.a & 0xFFFF_u32
+          if ra = local_reg(la, regalloc)
+            a.mov_w(Asm::RAX, ra)
+          else
+            a.mov_load32(Asm::RAX, REG_LOCALS, la.to_i32 * 8)
+          end
+          rb = local_reg(lb, regalloc) || (a.mov_load32(Asm::RCX, REG_LOCALS, lb.to_i32 * 8); Asm::RCX)
+          a.imul_w(Asm::RAX, rb)
+          a.mov_store64(REG_VSP, 0, Asm::RAX)
+          a.add_imm(REG_VSP, 8)
+        when .local_get_local_get_f64_add?, .local_get_local_get_f64_sub?, .local_get_local_get_f64_mul?
+          la = instr.a >> 16; lb = instr.a & 0xFFFF_u32
+          ra = local_reg(la, regalloc) || (a.mov_load64(Asm::RAX, REG_LOCALS, la.to_i32 * 8); Asm::RAX)
+          rb = local_reg(lb, regalloc) || (a.mov_load64(Asm::RCX, REG_LOCALS, lb.to_i32 * 8); Asm::RCX)
+          a.movq_xmm_r64(Asm::XMM0, ra)
+          a.movq_xmm_r64(Asm::XMM1, rb)
+          case instr.op
+          when .local_get_local_get_f64_add? then a.addsd(Asm::XMM0, Asm::XMM1)
+          when .local_get_local_get_f64_sub? then a.subsd(Asm::XMM0, Asm::XMM1)
+          else                                    a.mulsd(Asm::XMM0, Asm::XMM1)
+          end
+          a.movq_r64_xmm(Asm::RAX, Asm::XMM0)
+          a.mov_store64(REG_VSP, 0, Asm::RAX)
+          a.add_imm(REG_VSP, 8)
 
           # --- Control Flow + Cooperative Fiber Preemption ---
         when .jump?
@@ -465,6 +547,102 @@ module Awsm::Runtime::JIT
         when .i64_extend_i32_u?
           a.mov_load32(Asm::RAX, REG_VSP, -8)
           a.mov_store64(REG_VSP, -8, Asm::RAX)
+        when .f64_convert_i32_s?
+          a.mov_load32(Asm::RAX, REG_VSP, -8)
+          a.cvtsi2sd_w(Asm::XMM0, Asm::RAX)
+          a.movq_r64_xmm(Asm::RAX, Asm::XMM0)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
+        when .f64_convert_i32_u?
+          a.mov_load32(Asm::RAX, REG_VSP, -8) # zero-extended to 64-bit non-negative int64
+          a.cvtsi2sd_q(Asm::XMM0, Asm::RAX)
+          a.movq_r64_xmm(Asm::RAX, Asm::XMM0)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
+
+          # --- f64 arithmetic & comparisons (SSE2, IEEE 754 NaN-exact) ---
+        when .f64_add?
+          a.sub_imm(REG_VSP, 8)
+          a.mov_load64(Asm::RCX, REG_VSP, 0)
+          a.mov_load64(Asm::RAX, REG_VSP, -8)
+          a.movq_xmm_r64(Asm::XMM0, Asm::RAX)
+          a.movq_xmm_r64(Asm::XMM1, Asm::RCX)
+          a.addsd(Asm::XMM0, Asm::XMM1)
+          a.movq_r64_xmm(Asm::RAX, Asm::XMM0)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
+        when .f64_sub?
+          a.sub_imm(REG_VSP, 8)
+          a.mov_load64(Asm::RCX, REG_VSP, 0)
+          a.mov_load64(Asm::RAX, REG_VSP, -8)
+          a.movq_xmm_r64(Asm::XMM0, Asm::RAX)
+          a.movq_xmm_r64(Asm::XMM1, Asm::RCX)
+          a.subsd(Asm::XMM0, Asm::XMM1)
+          a.movq_r64_xmm(Asm::RAX, Asm::XMM0)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
+        when .f64_mul?
+          a.sub_imm(REG_VSP, 8)
+          a.mov_load64(Asm::RCX, REG_VSP, 0)
+          a.mov_load64(Asm::RAX, REG_VSP, -8)
+          a.movq_xmm_r64(Asm::XMM0, Asm::RAX)
+          a.movq_xmm_r64(Asm::XMM1, Asm::RCX)
+          a.mulsd(Asm::XMM0, Asm::XMM1)
+          a.movq_r64_xmm(Asm::RAX, Asm::XMM0)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
+        when .f64_div?
+          a.sub_imm(REG_VSP, 8)
+          a.mov_load64(Asm::RCX, REG_VSP, 0)
+          a.mov_load64(Asm::RAX, REG_VSP, -8)
+          a.movq_xmm_r64(Asm::XMM0, Asm::RAX)
+          a.movq_xmm_r64(Asm::XMM1, Asm::RCX)
+          a.divsd(Asm::XMM0, Asm::XMM1)
+          a.movq_r64_xmm(Asm::RAX, Asm::XMM0)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
+        when .f64_eq?
+          a.sub_imm(REG_VSP, 8)
+          a.mov_load64(Asm::RCX, REG_VSP, 0)
+          a.mov_load64(Asm::RAX, REG_VSP, -8)
+          a.movq_xmm_r64(Asm::XMM0, Asm::RAX)
+          a.movq_xmm_r64(Asm::XMM1, Asm::RCX)
+          a.ucomisd(Asm::XMM0, Asm::XMM1)
+          a.setcc(Cond::E, Asm::RAX)
+          a.movzx_r32_r8(Asm::RAX, Asm::RAX)
+          a.setcc(Cond::NP, Asm::RCX)
+          a.movzx_r32_r8(Asm::RCX, Asm::RCX)
+          a.and_w(Asm::RAX, Asm::RCX)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
+        when .f64_ne?
+          a.sub_imm(REG_VSP, 8)
+          a.mov_load64(Asm::RCX, REG_VSP, 0)
+          a.mov_load64(Asm::RAX, REG_VSP, -8)
+          a.movq_xmm_r64(Asm::XMM0, Asm::RAX)
+          a.movq_xmm_r64(Asm::XMM1, Asm::RCX)
+          a.ucomisd(Asm::XMM0, Asm::XMM1)
+          a.setcc(Cond::NE, Asm::RAX)
+          a.movzx_r32_r8(Asm::RAX, Asm::RAX)
+          a.setcc(Cond::P, Asm::RCX)
+          a.movzx_r32_r8(Asm::RCX, Asm::RCX)
+          a.or_w(Asm::RAX, Asm::RCX)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
+        when .f64_gt?, .f64_ge?, .f64_lt?, .f64_le?
+          a.sub_imm(REG_VSP, 8)
+          a.mov_load64(Asm::RCX, REG_VSP, 0)
+          a.mov_load64(Asm::RAX, REG_VSP, -8)
+          a.movq_xmm_r64(Asm::XMM0, Asm::RAX)
+          a.movq_xmm_r64(Asm::XMM1, Asm::RCX)
+          case instr.op
+          when .f64_gt?
+            a.ucomisd(Asm::XMM0, Asm::XMM1)
+            a.setcc(Cond::A, Asm::RAX)
+          when .f64_ge?
+            a.ucomisd(Asm::XMM0, Asm::XMM1)
+            a.setcc(Cond::AE, Asm::RAX)
+          when .f64_lt?
+            a.ucomisd(Asm::XMM1, Asm::XMM0)
+            a.setcc(Cond::A, Asm::RAX)
+          else
+            a.ucomisd(Asm::XMM1, Asm::XMM0)
+            a.setcc(Cond::AE, Asm::RAX)
+          end
+          a.movzx_r32_r8(Asm::RAX, Asm::RAX)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
 
           # --- Sandboxed Linear Memory Load/Store (bounds-checked against ctx->mem_size!) ---
         when .i32_load?
@@ -525,6 +703,35 @@ module Awsm::Runtime::JIT
           a.cmp(Asm::RDX, Asm::RCX)
           trap_patches << {a.jcc_rel32(Cond::A, 0), TrapCode::OutOfBoundsMemory}
           a.mov_store64_idx(REG_MEM_BASE, Asm::RAX, Asm::RSI)
+        when .i32_load8_u?
+          offset = instr.b.unsafe_as(UInt64)
+          a.mov_load32(Asm::RAX, REG_VSP, -8)
+          if offset != 0
+            a.mov_imm64(Asm::RCX, offset)
+            a.add(Asm::RAX, Asm::RCX)
+          end
+          a.mov(Asm::RDX, Asm::RAX)
+          a.add_imm(Asm::RDX, 1)
+          a.mov_load64(Asm::RCX, REG_CTX, OFF_MEM_SIZE)
+          a.cmp(Asm::RDX, Asm::RCX)
+          trap_patches << {a.jcc_rel32(Cond::A, 0), TrapCode::OutOfBoundsMemory}
+          a.movzx_load8_idx(Asm::RAX, REG_MEM_BASE, Asm::RAX)
+          a.mov_store64(REG_VSP, -8, Asm::RAX)
+        when .i32_store8?
+          offset = instr.b.unsafe_as(UInt64)
+          a.sub_imm(REG_VSP, 16)
+          a.mov_load32(Asm::RSI, REG_VSP, 8)
+          a.mov_load32(Asm::RAX, REG_VSP, 0)
+          if offset != 0
+            a.mov_imm64(Asm::RCX, offset)
+            a.add(Asm::RAX, Asm::RCX)
+          end
+          a.mov(Asm::RDX, Asm::RAX)
+          a.add_imm(Asm::RDX, 1)
+          a.mov_load64(Asm::RCX, REG_CTX, OFF_MEM_SIZE)
+          a.cmp(Asm::RDX, Asm::RCX)
+          trap_patches << {a.jcc_rel32(Cond::A, 0), TrapCode::OutOfBoundsMemory}
+          a.mov_store8_idx(REG_MEM_BASE, Asm::RAX, Asm::RSI)
 
           # --- Direct Self-Recursion (native `call rel32`, call-depth guarded!) ---
         when .call?

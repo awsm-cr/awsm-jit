@@ -123,6 +123,16 @@ module Awsm::Runtime::JIT
             next
           end
 
+          # LocalGet(a); Const64(k); I32GeU; JumpIf(target) -> BranchLocalGeUImm(a, k, target)
+          if o0.op.local_get? && o1.op.const64? && o2.op.i32_ge_u? && o3.op.jump_if? &&
+             o0.a < 0xFFFF_u32 && o1.b >= 0 && o1.b <= 4095
+            result << FlatOp.new(FlatOpKind::BranchLocalGeUImm, (o1.b.to_u32 << 16) | o0.a, o3.a.to_i64)
+            old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size); old_to_new.unsafe_put(i + 3, result.size)
+            changed = true
+            i += 4
+            next
+          end
+
           # LocalGet(a); Const64(k); I32LtS; JumpIfZero(target) -> BranchLocalLtSImmZero(a, k, target)
           if o0.op.local_get? && o1.op.const64? && o2.op.i32_lt_s? && o3.op.jump_if_zero? &&
              o0.a < 0xFFFF_u32 && o1.b >= 0 && o1.b <= 4095
@@ -146,6 +156,35 @@ module Awsm::Runtime::JIT
             changed = true
             i += 3
             next
+          end
+
+          # LocalGet(addr); Const64(val); I32Store8(offset) -> LocalGetConstI32Store8
+          if o0.op.local_get? && o1.op.const64? && o2.op.i32_store8? && o0.a < 0xFFFF_u32
+            val8 = (o1.b.to_u32! & 0xFF_u32)
+            result << FlatOp.new(FlatOpKind::LocalGetConstI32Store8, (val8 << 16) | o0.a, o2.b)
+            old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size)
+            changed = true
+            i += 3
+            next
+          end
+
+          # LocalGet(a); LocalGet(b); {I32Add, I32Mul, F64Add, F64Sub, F64Mul} -> fused 2-local binop
+          if o0.op.local_get? && o1.op.local_get? && o0.a < 0xFFFF_u32 && o1.a < 0xFFFF_u32
+            fused_op : FlatOpKind? = case o2.op
+            when .i32_add? then FlatOpKind::LocalGetLocalGetI32Add
+            when .i32_mul? then FlatOpKind::LocalGetLocalGetI32Mul
+            when .f64_add? then FlatOpKind::LocalGetLocalGetF64Add
+            when .f64_sub? then FlatOpKind::LocalGetLocalGetF64Sub
+            when .f64_mul? then FlatOpKind::LocalGetLocalGetF64Mul
+            else                nil
+            end
+            if fo = fused_op
+              result << FlatOp.new(fo, (o0.a << 16) | o1.a, 0_i64)
+              old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size)
+              changed = true
+              i += 3
+              next
+            end
           end
 
           # Constant folding: Const64(a); Const64(b); binary_op -> Const64(folded)
@@ -197,6 +236,15 @@ module Awsm::Runtime::JIT
           # LocalGet(addr); I32Load(offset) -> LocalGetI32Load
           if o0.op.local_get? && o1.op.i32_load?
             result << FlatOp.new(FlatOpKind::LocalGetI32Load, o0.a, o1.b)
+            old_to_new.unsafe_put(i + 1, result.size)
+            changed = true
+            i += 2
+            next
+          end
+
+          # LocalGet(addr); I32Load8U(offset) -> LocalGetI32Load8U
+          if o0.op.local_get? && o1.op.i32_load8_u?
+            result << FlatOp.new(FlatOpKind::LocalGetI32Load8U, o0.a, o1.b)
             old_to_new.unsafe_put(i + 1, result.size)
             changed = true
             i += 2

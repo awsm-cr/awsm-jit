@@ -26,22 +26,38 @@ module Awsm::Runtime::JIT
     REG_DEPTH     = Asm::X25
     REG_MAX_DEPTH = Asm::X26
 
-    # Hardware register-allocated hot locals for Tier::Optimized (locals 0..3)
-    # X27, X28 are callee-saved; X14, X15 are caller-saved (spilled only around rare yield_stub & self-calls)
-    REG_LOCAL_0 = Asm::X27
-    REG_LOCAL_1 = Asm::X28
-    REG_LOCAL_2 = Asm::X14
-    REG_LOCAL_3 = Asm::X15
+    # Hardware register-allocated hot locals for Tier::Optimized (locals 0..11)
+    # X27, X28 are callee-saved; X6..X15 are caller-saved (spilled only around rare yield_stub & self-calls)
+    REG_LOCAL_0  = Asm::X27
+    REG_LOCAL_1  = Asm::X28
+    REG_LOCAL_2  = Asm::X14
+    REG_LOCAL_3  = Asm::X15
+    REG_LOCAL_4  = Asm::X13
+    REG_LOCAL_5  = Asm::X12
+    REG_LOCAL_6  = Asm::X11
+    REG_LOCAL_7  = Asm::X10
+    REG_LOCAL_8  = Asm::X9
+    REG_LOCAL_9  = Asm::X8
+    REG_LOCAL_10 = Asm::X7
+    REG_LOCAL_11 = Asm::X6
 
     @[AlwaysInline]
     private def self.local_reg(idx : UInt32, regalloc : Bool) : UInt32?
       return nil unless regalloc
       case idx
-      when 0_u32 then REG_LOCAL_0
-      when 1_u32 then REG_LOCAL_1
-      when 2_u32 then REG_LOCAL_2
-      when 3_u32 then REG_LOCAL_3
-      else            nil
+      when  0_u32 then REG_LOCAL_0
+      when  1_u32 then REG_LOCAL_1
+      when  2_u32 then REG_LOCAL_2
+      when  3_u32 then REG_LOCAL_3
+      when  4_u32 then REG_LOCAL_4
+      when  5_u32 then REG_LOCAL_5
+      when  6_u32 then REG_LOCAL_6
+      when  7_u32 then REG_LOCAL_7
+      when  8_u32 then REG_LOCAL_8
+      when  9_u32 then REG_LOCAL_9
+      when 10_u32 then REG_LOCAL_10
+      when 11_u32 then REG_LOCAL_11
+      else             nil
       end
     end
 
@@ -77,7 +93,7 @@ module Awsm::Runtime::JIT
       effective = regalloc ? Optimizer.optimize(compiled) : compiled
       ops = effective.ops
       a = Asm.new(ops.size * 6 + 96)
-      num_reg_locals = regalloc ? Math.min(effective.local_count, 4) : 0
+      num_reg_locals = regalloc ? Math.min(effective.local_count, 12) : 0
 
       # --- Outer Entry Prologue (called from Crystal with X0 = JitContext*) ---
       # Save callee-saved registers FP, LR, X19..X28 (12 regs = 96 bytes, 16-byte aligned)
@@ -220,6 +236,14 @@ module Awsm::Runtime::JIT
           a.cmp_w(ra, rb)
           branch_patches << {a.pos, target_bc, :b_cond, Cond::HS, 0_u32}
           a.b_cond(Cond::HS, 0)
+        when .branch_local_ge_u_imm?
+          la = instr.a & 0xFFFF_u32
+          imm = instr.a >> 16
+          target_bc = instr.b.to_i32
+          ra = local_reg(la, regalloc) || (a.ldr_w(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
+          a.cmp_w_imm(ra, imm)
+          branch_patches << {a.pos, target_bc, :b_cond, Cond::HS, 0_u32}
+          a.b_cond(Cond::HS, 0)
         when .branch_local_lt_s_imm_zero?
           la = instr.a & 0xFFFF_u32
           imm = instr.a >> 16
@@ -280,6 +304,71 @@ module Awsm::Runtime::JIT
           a.b_cond(Cond::HI, 0)
           rv = local_reg(val_i, regalloc) || (a.ldr_w(Asm::X1, REG_LOCALS, val_i.to_i32 * 8); Asm::X1)
           a.str_w_reg(rv, REG_MEM_BASE, Asm::X0)
+        when .local_get_i32_load8_u?
+          if r = local_reg(instr.a, regalloc)
+            a.mov_w(Asm::X0, r)
+          else
+            a.ldr_w(Asm::X0, REG_LOCALS, instr.a.to_i32 * 8)
+          end
+          off = instr.b.to_u64!
+          if off != 0
+            a.mov_imm64(Asm::X1, off)
+            a.add(Asm::X0, Asm::X0, Asm::X1)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 1_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          a.ldrb_reg(Asm::X0, REG_MEM_BASE, Asm::X0)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .local_get_const_i32_store8?
+          addr_i = instr.a & 0xFFFF_u32
+          val8 = (instr.a >> 16) & 0xFF_u32
+          if ra = local_reg(addr_i, regalloc)
+            a.mov_w(Asm::X0, ra)
+          else
+            a.ldr_w(Asm::X0, REG_LOCALS, addr_i.to_i32 * 8)
+          end
+          off = instr.b.to_u64!
+          if off != 0
+            a.mov_imm64(Asm::X2, off)
+            a.add(Asm::X0, Asm::X0, Asm::X2)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 1_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          if val8 == 0
+            a.strb_reg(Asm::XZR, REG_MEM_BASE, Asm::X0)
+          else
+            a.movz(Asm::X1, val8, 0_u32)
+            a.strb_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
+          end
+        when .local_get_local_get_i32_add?
+          la = instr.a >> 16; lb = instr.a & 0xFFFF_u32
+          ra = local_reg(la, regalloc) || (a.ldr_w(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
+          rb = local_reg(lb, regalloc) || (a.ldr_w(Asm::X1, REG_LOCALS, lb.to_i32 * 8); Asm::X1)
+          a.add_w(Asm::X0, ra, rb)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .local_get_local_get_i32_mul?
+          la = instr.a >> 16; lb = instr.a & 0xFFFF_u32
+          ra = local_reg(la, regalloc) || (a.ldr_w(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
+          rb = local_reg(lb, regalloc) || (a.ldr_w(Asm::X1, REG_LOCALS, lb.to_i32 * 8); Asm::X1)
+          a.mul_w(Asm::X0, ra, rb)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .local_get_local_get_f64_add?, .local_get_local_get_f64_sub?, .local_get_local_get_f64_mul?
+          la = instr.a >> 16; lb = instr.a & 0xFFFF_u32
+          ra = local_reg(la, regalloc) || (a.ldr(Asm::X0, REG_LOCALS, la.to_i32 * 8); Asm::X0)
+          rb = local_reg(lb, regalloc) || (a.ldr(Asm::X1, REG_LOCALS, lb.to_i32 * 8); Asm::X1)
+          a.fmov_d_from_x(Asm::D0, ra)
+          a.fmov_d_from_x(Asm::D1, rb)
+          case instr.op
+          when .local_get_local_get_f64_add? then a.fadd_d(Asm::D0, Asm::D0, Asm::D1)
+          when .local_get_local_get_f64_sub? then a.fsub_d(Asm::D0, Asm::D0, Asm::D1)
+          else                                    a.fmul_d(Asm::D0, Asm::D0, Asm::D1)
+          end
+          a.fmov_x_from_d(Asm::X0, Asm::D0)
+          a.str_post(Asm::X0, REG_VSP, 8)
         when .drop?
           a.sub_imm(REG_VSP, REG_VSP, 8_u32)
         when .select?
@@ -545,6 +634,66 @@ module Awsm::Runtime::JIT
           a.ldr_pre(Asm::X0, REG_VSP, -8)
           a.mov_w(Asm::X0, Asm::X0)
           a.str_post(Asm::X0, REG_VSP, 8)
+        when .f64_convert_i32_s?
+          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          a.scvtf_d_w(Asm::D0, Asm::X0)
+          a.fmov_x_from_d(Asm::X0, Asm::D0)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .f64_convert_i32_u?
+          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          a.ucvtf_d_w(Asm::D0, Asm::X0)
+          a.fmov_x_from_d(Asm::X0, Asm::D0)
+          a.str_post(Asm::X0, REG_VSP, 8)
+
+          # --- f64 arithmetic & comparisons (IEEE 754 NaN-exact) ---
+        when .f64_add?
+          a.ldr_pre(Asm::X1, REG_VSP, -8)
+          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          a.fmov_d_from_x(Asm::D0, Asm::X0)
+          a.fmov_d_from_x(Asm::D1, Asm::X1)
+          a.fadd_d(Asm::D0, Asm::D0, Asm::D1)
+          a.fmov_x_from_d(Asm::X0, Asm::D0)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .f64_sub?
+          a.ldr_pre(Asm::X1, REG_VSP, -8)
+          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          a.fmov_d_from_x(Asm::D0, Asm::X0)
+          a.fmov_d_from_x(Asm::D1, Asm::X1)
+          a.fsub_d(Asm::D0, Asm::D0, Asm::D1)
+          a.fmov_x_from_d(Asm::X0, Asm::D0)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .f64_mul?
+          a.ldr_pre(Asm::X1, REG_VSP, -8)
+          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          a.fmov_d_from_x(Asm::D0, Asm::X0)
+          a.fmov_d_from_x(Asm::D1, Asm::X1)
+          a.fmul_d(Asm::D0, Asm::D0, Asm::D1)
+          a.fmov_x_from_d(Asm::X0, Asm::D0)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .f64_div?
+          a.ldr_pre(Asm::X1, REG_VSP, -8)
+          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          a.fmov_d_from_x(Asm::D0, Asm::X0)
+          a.fmov_d_from_x(Asm::D1, Asm::X1)
+          a.fdiv_d(Asm::D0, Asm::D0, Asm::D1)
+          a.fmov_x_from_d(Asm::X0, Asm::D0)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .f64_eq?, .f64_ne?, .f64_lt?, .f64_gt?, .f64_le?, .f64_ge?
+          cond = case instr.op
+                 when .f64_eq? then Cond::EQ
+                 when .f64_ne? then Cond::NE
+                 when .f64_lt? then Cond::MI
+                 when .f64_gt? then Cond::GT
+                 when .f64_le? then Cond::LS
+                 else               Cond::GE
+                 end
+          a.ldr_pre(Asm::X1, REG_VSP, -8)
+          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          a.fmov_d_from_x(Asm::D0, Asm::X0)
+          a.fmov_d_from_x(Asm::D1, Asm::X1)
+          a.fcmp_d(Asm::D0, Asm::D1)
+          a.cset_w(Asm::X0, cond)
+          a.str_post(Asm::X0, REG_VSP, 8)
 
           # --- Sandboxed Linear Memory Load/Store (bounds-checked before every access!) ---
         when .i32_load?
@@ -603,6 +752,34 @@ module Awsm::Runtime::JIT
           trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
           a.b_cond(Cond::HI, 0)
           a.str_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
+        when .i32_load8_u?
+          offset = instr.b.unsafe_as(UInt64)
+          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          a.mov_w(Asm::X0, Asm::X0)
+          if offset != 0
+            a.mov_imm64(Asm::X2, offset)
+            a.add(Asm::X0, Asm::X0, Asm::X2)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 1_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          a.ldrb_reg(Asm::X0, REG_MEM_BASE, Asm::X0)
+          a.str_post(Asm::X0, REG_VSP, 8)
+        when .i32_store8?
+          offset = instr.b.unsafe_as(UInt64)
+          a.ldr_pre(Asm::X1, REG_VSP, -8)
+          a.ldr_pre(Asm::X0, REG_VSP, -8)
+          a.mov_w(Asm::X0, Asm::X0)
+          if offset != 0
+            a.mov_imm64(Asm::X2, offset)
+            a.add(Asm::X0, Asm::X0, Asm::X2)
+          end
+          a.add_imm(Asm::X2, Asm::X0, 1_u32)
+          a.cmp(Asm::X2, REG_MEM_SIZE)
+          trap_patches << {a.pos, TrapCode::OutOfBoundsMemory, Cond::HI, 0_u32}
+          a.b_cond(Cond::HI, 0)
+          a.strb_reg(Asm::X1, REG_MEM_BASE, Asm::X0)
 
           # --- Direct Self-Recursion (native `bl`, zero allocations, stack-depth guarded!) ---
         when .call?
@@ -707,16 +884,24 @@ module Awsm::Runtime::JIT
       a.ret
 
       # --- Cooperative Fiber Yield Helper Stub ---
-      # Called via `bl` when fuel <= 0; preserves X14/X15 (reg-allocated locals 2..3) and X19..X28!
+      # Called via `bl` when fuel <= 0; preserves X6..X15 (reg-allocated locals 2..11) and X19..X28!
       yield_stub_pos = a.pos
-      a.stp_pre(Asm::FP, Asm::LR, Asm::SP, -32)
-      a.stp(Asm::X14, Asm::X15, Asm::SP, 16)
+      a.stp_pre(Asm::FP, Asm::LR, Asm::SP, -96)
+      a.stp(Asm::X6, Asm::X7, Asm::SP, 16)
+      a.stp(Asm::X8, Asm::X9, Asm::SP, 32)
+      a.stp(Asm::X10, Asm::X11, Asm::SP, 48)
+      a.stp(Asm::X12, Asm::X13, Asm::SP, 64)
+      a.stp(Asm::X14, Asm::X15, Asm::SP, 80)
       a.mov(Asm::X0, REG_CTX)
       a.ldr(Asm::X1, REG_CTX, OFF_YIELD_FN)
       a.blr(Asm::X1)
       a.movz(REG_FUEL, FUEL_REFILL, 0_u32)
-      a.ldp(Asm::X14, Asm::X15, Asm::SP, 16)
-      a.ldp_post(Asm::FP, Asm::LR, Asm::SP, 32)
+      a.ldp(Asm::X14, Asm::X15, Asm::SP, 80)
+      a.ldp(Asm::X12, Asm::X13, Asm::SP, 64)
+      a.ldp(Asm::X10, Asm::X11, Asm::SP, 48)
+      a.ldp(Asm::X8, Asm::X9, Asm::SP, 32)
+      a.ldp(Asm::X6, Asm::X7, Asm::SP, 16)
+      a.ldp_post(Asm::FP, Asm::LR, Asm::SP, 96)
       a.ret
 
       # --- Trap Stubs (write trap_code to JitContext and return cleanly!) ---

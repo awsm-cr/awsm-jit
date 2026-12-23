@@ -133,6 +133,8 @@ module Awsm::Runtime
     F64Gt
     F64Le
     F64Ge
+    F64ConvertI32S
+    F64ConvertI32U
 
     # Conversions
     I32WrapI64
@@ -154,6 +156,13 @@ module Awsm::Runtime
     LocalGetAddConstI32      # push i32(locals[a]) + i32(b)
     LocalGetI32Load          # push i32.load(locals[a] + b) (zero vstack pop!)
     LocalGetLocalGetI32Store # i32.store(locals[a >> 16] + b, locals[a & 0xFFFF]) (zero vstack!)
+    LocalGetI32Load8U        # push i32.load8_u(locals[a] + b) (zero vstack pop!)
+    LocalGetConstI32Store8   # i32.store8(locals[a & 0xFFFF] + b, (a >> 16) & 0xFF) (zero vstack!)
+    LocalGetLocalGetI32Add   # push i32(locals[a >> 16]) + i32(locals[a & 0xFFFF])
+    LocalGetLocalGetI32Mul   # push i32(locals[a >> 16]) * i32(locals[a & 0xFFFF])
+    LocalGetLocalGetF64Add   # push f64(locals[a >> 16]) + f64(locals[a & 0xFFFF])
+    LocalGetLocalGetF64Sub   # push f64(locals[a >> 16]) - f64(locals[a & 0xFFFF])
+    LocalGetLocalGetF64Mul   # push f64(locals[a >> 16]) * f64(locals[a & 0xFFFF])
   end
 
   # Compact 16-byte flat instruction
@@ -340,98 +349,100 @@ module Awsm::Runtime
         ops << FlatOp.new(kind, 0_u32, off)
       when AST::SimpleInstruction
         kind = case instr.opcode
-               when .nop?              then FlatOpKind::Nop
-               when .unreachable?      then FlatOpKind::Unreachable
-               when .return?           then FlatOpKind::Return
-               when .drop?             then FlatOpKind::Drop
-               when .select?           then FlatOpKind::Select
-               when .i32_eqz?          then FlatOpKind::I32Eqz
-               when .i32_eq?           then FlatOpKind::I32Eq
-               when .i32_ne?           then FlatOpKind::I32Ne
-               when .i32_lt_s?         then FlatOpKind::I32LtS
-               when .i32_lt_u?         then FlatOpKind::I32LtU
-               when .i32_gt_s?         then FlatOpKind::I32GtS
-               when .i32_gt_u?         then FlatOpKind::I32GtU
-               when .i32_le_s?         then FlatOpKind::I32LeS
-               when .i32_le_u?         then FlatOpKind::I32LeU
-               when .i32_ge_s?         then FlatOpKind::I32GeS
-               when .i32_ge_u?         then FlatOpKind::I32GeU
-               when .i32_clz?          then FlatOpKind::I32Clz
-               when .i32_ctz?          then FlatOpKind::I32Ctz
-               when .i32_popcnt?       then FlatOpKind::I32Popcnt
-               when .i32_add?          then FlatOpKind::I32Add
-               when .i32_sub?          then FlatOpKind::I32Sub
-               when .i32_mul?          then FlatOpKind::I32Mul
-               when .i32_div_s?        then FlatOpKind::I32DivS
-               when .i32_div_u?        then FlatOpKind::I32DivU
-               when .i32_rem_s?        then FlatOpKind::I32RemS
-               when .i32_rem_u?        then FlatOpKind::I32RemU
-               when .i32_and?          then FlatOpKind::I32And
-               when .i32_or?           then FlatOpKind::I32Or
-               when .i32_xor?          then FlatOpKind::I32Xor
-               when .i32_shl?          then FlatOpKind::I32Shl
-               when .i32_shr_s?        then FlatOpKind::I32ShrS
-               when .i32_shr_u?        then FlatOpKind::I32ShrU
-               when .i32_rotl?         then FlatOpKind::I32Rotl
-               when .i32_rotr?         then FlatOpKind::I32Rotr
-               when .i64_eqz?          then FlatOpKind::I64Eqz
-               when .i64_eq?           then FlatOpKind::I64Eq
-               when .i64_ne?           then FlatOpKind::I64Ne
-               when .i64_lt_s?         then FlatOpKind::I64LtS
-               when .i64_lt_u?         then FlatOpKind::I64LtU
-               when .i64_gt_s?         then FlatOpKind::I64GtS
-               when .i64_gt_u?         then FlatOpKind::I64GtU
-               when .i64_le_s?         then FlatOpKind::I64LeS
-               when .i64_le_u?         then FlatOpKind::I64LeU
-               when .i64_ge_s?         then FlatOpKind::I64GeS
-               when .i64_ge_u?         then FlatOpKind::I64GeU
-               when .i64_clz?          then FlatOpKind::I64Clz
-               when .i64_ctz?          then FlatOpKind::I64Ctz
-               when .i64_popcnt?       then FlatOpKind::I64Popcnt
-               when .i64_add?          then FlatOpKind::I64Add
-               when .i64_sub?          then FlatOpKind::I64Sub
-               when .i64_mul?          then FlatOpKind::I64Mul
-               when .i64_div_s?        then FlatOpKind::I64DivS
-               when .i64_div_u?        then FlatOpKind::I64DivU
-               when .i64_rem_s?        then FlatOpKind::I64RemS
-               when .i64_rem_u?        then FlatOpKind::I64RemU
-               when .i64_and?          then FlatOpKind::I64And
-               when .i64_or?           then FlatOpKind::I64Or
-               when .i64_xor?          then FlatOpKind::I64Xor
-               when .i64_shl?          then FlatOpKind::I64Shl
-               when .i64_shr_s?        then FlatOpKind::I64ShrS
-               when .i64_shr_u?        then FlatOpKind::I64ShrU
-               when .i64_rotl?         then FlatOpKind::I64Rotl
-               when .i64_rotr?         then FlatOpKind::I64Rotr
-               when .f32_add?          then FlatOpKind::F32Add
-               when .f32_sub?          then FlatOpKind::F32Sub
-               when .f32_mul?          then FlatOpKind::F32Mul
-               when .f32_div?          then FlatOpKind::F32Div
-               when .f32_eq?           then FlatOpKind::F32Eq
-               when .f32_ne?           then FlatOpKind::F32Ne
-               when .f32_lt?           then FlatOpKind::F32Lt
-               when .f32_gt?           then FlatOpKind::F32Gt
-               when .f32_le?           then FlatOpKind::F32Le
-               when .f32_ge?           then FlatOpKind::F32Ge
-               when .f64_add?          then FlatOpKind::F64Add
-               when .f64_sub?          then FlatOpKind::F64Sub
-               when .f64_mul?          then FlatOpKind::F64Mul
-               when .f64_div?          then FlatOpKind::F64Div
-               when .f64_eq?           then FlatOpKind::F64Eq
-               when .f64_ne?           then FlatOpKind::F64Ne
-               when .f64_lt?           then FlatOpKind::F64Lt
-               when .f64_gt?           then FlatOpKind::F64Gt
-               when .f64_le?           then FlatOpKind::F64Le
-               when .f64_ge?           then FlatOpKind::F64Ge
-               when .i32_wrap_i64?     then FlatOpKind::I32WrapI64
-               when .i64_extend_i32_s? then FlatOpKind::I64ExtendI32S
-               when .i64_extend_i32_u? then FlatOpKind::I64ExtendI32U
-               when .i32_extend8_s?    then FlatOpKind::I32Extend8S
-               when .i32_extend16_s?   then FlatOpKind::I32Extend16S
-               when .i64_extend8_s?    then FlatOpKind::I64Extend8S
-               when .i64_extend16_s?   then FlatOpKind::I64Extend16S
-               when .i64_extend32_s?   then FlatOpKind::I64Extend32S
-               else                         return false
+               when .nop?               then FlatOpKind::Nop
+               when .unreachable?       then FlatOpKind::Unreachable
+               when .return?            then FlatOpKind::Return
+               when .drop?              then FlatOpKind::Drop
+               when .select?            then FlatOpKind::Select
+               when .i32_eqz?           then FlatOpKind::I32Eqz
+               when .i32_eq?            then FlatOpKind::I32Eq
+               when .i32_ne?            then FlatOpKind::I32Ne
+               when .i32_lt_s?          then FlatOpKind::I32LtS
+               when .i32_lt_u?          then FlatOpKind::I32LtU
+               when .i32_gt_s?          then FlatOpKind::I32GtS
+               when .i32_gt_u?          then FlatOpKind::I32GtU
+               when .i32_le_s?          then FlatOpKind::I32LeS
+               when .i32_le_u?          then FlatOpKind::I32LeU
+               when .i32_ge_s?          then FlatOpKind::I32GeS
+               when .i32_ge_u?          then FlatOpKind::I32GeU
+               when .i32_clz?           then FlatOpKind::I32Clz
+               when .i32_ctz?           then FlatOpKind::I32Ctz
+               when .i32_popcnt?        then FlatOpKind::I32Popcnt
+               when .i32_add?           then FlatOpKind::I32Add
+               when .i32_sub?           then FlatOpKind::I32Sub
+               when .i32_mul?           then FlatOpKind::I32Mul
+               when .i32_div_s?         then FlatOpKind::I32DivS
+               when .i32_div_u?         then FlatOpKind::I32DivU
+               when .i32_rem_s?         then FlatOpKind::I32RemS
+               when .i32_rem_u?         then FlatOpKind::I32RemU
+               when .i32_and?           then FlatOpKind::I32And
+               when .i32_or?            then FlatOpKind::I32Or
+               when .i32_xor?           then FlatOpKind::I32Xor
+               when .i32_shl?           then FlatOpKind::I32Shl
+               when .i32_shr_s?         then FlatOpKind::I32ShrS
+               when .i32_shr_u?         then FlatOpKind::I32ShrU
+               when .i32_rotl?          then FlatOpKind::I32Rotl
+               when .i32_rotr?          then FlatOpKind::I32Rotr
+               when .i64_eqz?           then FlatOpKind::I64Eqz
+               when .i64_eq?            then FlatOpKind::I64Eq
+               when .i64_ne?            then FlatOpKind::I64Ne
+               when .i64_lt_s?          then FlatOpKind::I64LtS
+               when .i64_lt_u?          then FlatOpKind::I64LtU
+               when .i64_gt_s?          then FlatOpKind::I64GtS
+               when .i64_gt_u?          then FlatOpKind::I64GtU
+               when .i64_le_s?          then FlatOpKind::I64LeS
+               when .i64_le_u?          then FlatOpKind::I64LeU
+               when .i64_ge_s?          then FlatOpKind::I64GeS
+               when .i64_ge_u?          then FlatOpKind::I64GeU
+               when .i64_clz?           then FlatOpKind::I64Clz
+               when .i64_ctz?           then FlatOpKind::I64Ctz
+               when .i64_popcnt?        then FlatOpKind::I64Popcnt
+               when .i64_add?           then FlatOpKind::I64Add
+               when .i64_sub?           then FlatOpKind::I64Sub
+               when .i64_mul?           then FlatOpKind::I64Mul
+               when .i64_div_s?         then FlatOpKind::I64DivS
+               when .i64_div_u?         then FlatOpKind::I64DivU
+               when .i64_rem_s?         then FlatOpKind::I64RemS
+               when .i64_rem_u?         then FlatOpKind::I64RemU
+               when .i64_and?           then FlatOpKind::I64And
+               when .i64_or?            then FlatOpKind::I64Or
+               when .i64_xor?           then FlatOpKind::I64Xor
+               when .i64_shl?           then FlatOpKind::I64Shl
+               when .i64_shr_s?         then FlatOpKind::I64ShrS
+               when .i64_shr_u?         then FlatOpKind::I64ShrU
+               when .i64_rotl?          then FlatOpKind::I64Rotl
+               when .i64_rotr?          then FlatOpKind::I64Rotr
+               when .f32_add?           then FlatOpKind::F32Add
+               when .f32_sub?           then FlatOpKind::F32Sub
+               when .f32_mul?           then FlatOpKind::F32Mul
+               when .f32_div?           then FlatOpKind::F32Div
+               when .f32_eq?            then FlatOpKind::F32Eq
+               when .f32_ne?            then FlatOpKind::F32Ne
+               when .f32_lt?            then FlatOpKind::F32Lt
+               when .f32_gt?            then FlatOpKind::F32Gt
+               when .f32_le?            then FlatOpKind::F32Le
+               when .f32_ge?            then FlatOpKind::F32Ge
+               when .f64_add?           then FlatOpKind::F64Add
+               when .f64_sub?           then FlatOpKind::F64Sub
+               when .f64_mul?           then FlatOpKind::F64Mul
+               when .f64_div?           then FlatOpKind::F64Div
+               when .f64_eq?            then FlatOpKind::F64Eq
+               when .f64_ne?            then FlatOpKind::F64Ne
+               when .f64_lt?            then FlatOpKind::F64Lt
+               when .f64_gt?            then FlatOpKind::F64Gt
+               when .f64_le?            then FlatOpKind::F64Le
+               when .f64_ge?            then FlatOpKind::F64Ge
+               when .f64_convert_i32_s? then FlatOpKind::F64ConvertI32S
+               when .f64_convert_i32_u? then FlatOpKind::F64ConvertI32U
+               when .i32_wrap_i64?      then FlatOpKind::I32WrapI64
+               when .i64_extend_i32_s?  then FlatOpKind::I64ExtendI32S
+               when .i64_extend_i32_u?  then FlatOpKind::I64ExtendI32U
+               when .i32_extend8_s?     then FlatOpKind::I32Extend8S
+               when .i32_extend16_s?    then FlatOpKind::I32Extend16S
+               when .i64_extend8_s?     then FlatOpKind::I64Extend8S
+               when .i64_extend16_s?    then FlatOpKind::I64Extend16S
+               when .i64_extend32_s?    then FlatOpKind::I64Extend32S
+               else                          return false
                end
         ops << FlatOp.new(kind)
       else
