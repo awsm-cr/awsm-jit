@@ -50,31 +50,55 @@ module Awsm::Runtime::JIT
     def self.optimize(compiled : CompiledFunction) : CompiledFunction
       src = compiled.ops
       n = src.size
+      return compiled if n <= 1
 
-      # Step 1: Collect all jump target PCs in a flat Bool array (zero Hash/Set overhead!)
-      targets = Array(Bool).new(n + 1, false)
-      src.each do |op|
+      # Stack-allocate target & PC-remap tables for functions <= 256 ops (zero heap alloc!)
+      if n <= 256
+        stack_targets = StaticArray(Bool, 257).new(false)
+        stack_remap = StaticArray(Int32, 257).new(0)
+        optimize_with_tables(compiled, src, n, stack_targets.to_slice, stack_remap.to_slice)
+      else
+        heap_targets = Slice(Bool).new(n + 1, false)
+        heap_remap = Slice(Int32).new(n + 1, 0)
+        optimize_with_tables(compiled, src, n, heap_targets, heap_remap)
+      end
+    end
+
+    private def self.optimize_with_tables(
+      compiled : CompiledFunction,
+      src : Slice(FlatOp),
+      n : Int32,
+      targets : Slice(Bool),
+      old_to_new : Slice(Int32),
+    ) : CompiledFunction
+      has_jumps = false
+      j = 0
+      while j < n
+        op = src.unsafe_fetch(j)
         if op.op.jump? || op.op.jump_if? || op.op.jump_if_zero?
+          has_jumps = true
           t = op.a.to_i32
-          targets[t] = true if t >= 0 && t <= n
+          targets.unsafe_put(t, true) if t >= 0 && t <= n
         end
+        j += 1
       end
 
       result = Array(FlatOp).new(n)
-      old_to_new = Array(Int32).new(n + 1, 0)
+      changed = false
 
       i = 0
       while i < n
-        old_to_new[i] = result.size
+        old_to_new.unsafe_put(i, result.size)
 
         # 4-op fusions (require i+1, i+2, i+3 NOT to be jump targets)
-        if i + 3 < n && !targets[i + 1] && !targets[i + 2] && !targets[i + 3]
-          o0 = src[i]; o1 = src[i + 1]; o2 = src[i + 2]; o3 = src[i + 3]
+        if i + 3 < n && !targets.unsafe_fetch(i + 1) && !targets.unsafe_fetch(i + 2) && !targets.unsafe_fetch(i + 3)
+          o0 = src.unsafe_fetch(i); o1 = src.unsafe_fetch(i + 1); o2 = src.unsafe_fetch(i + 2); o3 = src.unsafe_fetch(i + 3)
 
           # LocalGet(x); Const64(k); I32Add; LocalSet(x) -> LocalIncI32(x, k)
           if o0.op.local_get? && o1.op.const64? && o2.op.i32_add? && o3.op.local_set? && o0.a == o3.a
             result << FlatOp.new(FlatOpKind::LocalIncI32, o0.a, o1.b)
-            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size; old_to_new[i + 3] = result.size
+            old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size); old_to_new.unsafe_put(i + 3, result.size)
+            changed = true
             i += 4
             next
           end
@@ -83,7 +107,8 @@ module Awsm::Runtime::JIT
           if o0.op.local_get? && o1.op.local_get? && o2.op.i32_add? && o3.op.local_set? &&
              o0.a == o3.a && o0.a < 0xFFFF_u32 && o1.a < 0xFFFF_u32
             result << FlatOp.new(FlatOpKind::LocalAddLocalI32, (o0.a << 16) | o1.a, 0_i64)
-            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size; old_to_new[i + 3] = result.size
+            old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size); old_to_new.unsafe_put(i + 3, result.size)
+            changed = true
             i += 4
             next
           end
@@ -92,7 +117,8 @@ module Awsm::Runtime::JIT
           if o0.op.local_get? && o1.op.local_get? && o2.op.i32_ge_u? && o3.op.jump_if? &&
              o0.a < 0xFFFF_u32 && o1.a < 0xFFFF_u32
             result << FlatOp.new(FlatOpKind::BranchLocalGeU, (o0.a << 16) | o1.a, o3.a.to_i64)
-            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size; old_to_new[i + 3] = result.size
+            old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size); old_to_new.unsafe_put(i + 3, result.size)
+            changed = true
             i += 4
             next
           end
@@ -101,21 +127,23 @@ module Awsm::Runtime::JIT
           if o0.op.local_get? && o1.op.const64? && o2.op.i32_lt_s? && o3.op.jump_if_zero? &&
              o0.a < 0xFFFF_u32 && o1.b >= 0 && o1.b <= 4095
             result << FlatOp.new(FlatOpKind::BranchLocalLtSImmZero, (o1.b.to_u32 << 16) | o0.a, o3.a.to_i64)
-            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size; old_to_new[i + 3] = result.size
+            old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size); old_to_new.unsafe_put(i + 3, result.size)
+            changed = true
             i += 4
             next
           end
         end
 
         # 3-op fusions & constant folding
-        if i + 2 < n && !targets[i + 1] && !targets[i + 2]
-          o0 = src[i]; o1 = src[i + 1]; o2 = src[i + 2]
+        if i + 2 < n && !targets.unsafe_fetch(i + 1) && !targets.unsafe_fetch(i + 2)
+          o0 = src.unsafe_fetch(i); o1 = src.unsafe_fetch(i + 1); o2 = src.unsafe_fetch(i + 2)
 
           # LocalGet(addr); LocalGet(val); I32Store(offset) -> LocalGetLocalGetI32Store
           if o0.op.local_get? && o1.op.local_get? && o2.op.i32_store? &&
              o0.a < 0xFFFF_u32 && o1.a < 0xFFFF_u32
             result << FlatOp.new(FlatOpKind::LocalGetLocalGetI32Store, (o0.a << 16) | o1.a, o2.b)
-            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size
+            old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size)
+            changed = true
             i += 3
             next
           end
@@ -136,7 +164,8 @@ module Awsm::Runtime::JIT
             end
             if f = folded
               result << FlatOp.new(FlatOpKind::Const64, 0_u32, f)
-              old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size
+              old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size)
+              changed = true
               i += 3
               next
             end
@@ -145,7 +174,8 @@ module Awsm::Runtime::JIT
           # LocalGet(x); Const64(k); I32Sub -> LocalGetSubConstI32(x, k)
           if o0.op.local_get? && o1.op.const64? && o2.op.i32_sub? && o1.b >= 0 && o1.b <= 4095
             result << FlatOp.new(FlatOpKind::LocalGetSubConstI32, o0.a, o1.b)
-            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size
+            old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size)
+            changed = true
             i += 3
             next
           end
@@ -153,49 +183,60 @@ module Awsm::Runtime::JIT
           # LocalGet(x); Const64(k); I32Add -> LocalGetAddConstI32(x, k)
           if o0.op.local_get? && o1.op.const64? && o2.op.i32_add? && o1.b >= 0 && o1.b <= 4095
             result << FlatOp.new(FlatOpKind::LocalGetAddConstI32, o0.a, o1.b)
-            old_to_new[i + 1] = result.size; old_to_new[i + 2] = result.size
+            old_to_new.unsafe_put(i + 1, result.size); old_to_new.unsafe_put(i + 2, result.size)
+            changed = true
             i += 3
             next
           end
         end
 
         # 2-op fusions & algebraic identities
-        if i + 1 < n && !targets[i + 1]
-          o0 = src[i]; o1 = src[i + 1]
+        if i + 1 < n && !targets.unsafe_fetch(i + 1)
+          o0 = src.unsafe_fetch(i); o1 = src.unsafe_fetch(i + 1)
 
           # LocalGet(addr); I32Load(offset) -> LocalGetI32Load
           if o0.op.local_get? && o1.op.i32_load?
             result << FlatOp.new(FlatOpKind::LocalGetI32Load, o0.a, o1.b)
-            old_to_new[i + 1] = result.size
+            old_to_new.unsafe_put(i + 1, result.size)
+            changed = true
             i += 2
             next
           end
           if o0.op.const64? && o0.b == 0 && (o1.op.i32_add? || o1.op.i32_sub? || o1.op.i32_or? || o1.op.i32_xor? ||
              o1.op.i64_add? || o1.op.i64_sub? || o1.op.i64_or? || o1.op.i64_xor?)
-            old_to_new[i + 1] = result.size
+            old_to_new.unsafe_put(i + 1, result.size)
+            changed = true
             i += 2
             next
           end
           if o0.op.const64? && o0.b == 1 && (o1.op.i32_mul? || o1.op.i64_mul?)
-            old_to_new[i + 1] = result.size
+            old_to_new.unsafe_put(i + 1, result.size)
+            changed = true
             i += 2
             next
           end
         end
 
-        result << src[i]
+        result << src.unsafe_fetch(i)
         i += 1
       end
-      old_to_new[n] = result.size
 
-      # Step 2: Remap all jump targets from old PCs to new PCs
-      result.size.times do |idx|
-        op = result[idx]
-        case op.op
-        when .jump?, .jump_if?, .jump_if_zero?
-          result[idx] = FlatOp.new(op.op, old_to_new[op.a.to_i32].to_u32, op.b)
-        when .branch_local_ge_u?, .branch_local_ge_u_imm?, .branch_local_lt_s_imm_zero?
-          result[idx] = FlatOp.new(op.op, op.a, old_to_new[op.b.to_i32].to_i64)
+      return compiled unless changed
+      old_to_new.unsafe_put(n, result.size)
+
+      # Step 2: Remap all jump targets from old PCs to new PCs (skipped if no jumps!)
+      if has_jumps
+        idx = 0
+        rsize = result.size
+        while idx < rsize
+          op = result.unsafe_fetch(idx)
+          case op.op
+          when .jump?, .jump_if?, .jump_if_zero?
+            result.unsafe_put(idx, FlatOp.new(op.op, old_to_new.unsafe_fetch(op.a.to_i32).to_u32, op.b))
+          when .branch_local_ge_u?, .branch_local_ge_u_imm?, .branch_local_lt_s_imm_zero?
+            result.unsafe_put(idx, FlatOp.new(op.op, op.a, old_to_new.unsafe_fetch(op.b.to_i32).to_i64))
+          end
+          idx += 1
         end
       end
 
