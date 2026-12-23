@@ -585,23 +585,25 @@ module Awsm::Runtime::JIT
       epilogue_pos = a.pos
       a.ret
 
-      # --- Cooperative Fiber Yield Stub (preserves R8..R11 across System V call!) ---
+      # --- Cooperative Fiber Yield Stub (preserves R8..R11 & guarantees 16-byte RSP alignment!) ---
       yield_stub_pos = a.pos
-      # Push R8..R11 (4 regs = 32 bytes) + 8-byte alignment if needed (call pushed 8 bytes -> RSP 8 mod 16 -> push 1 extra reg = 40 bytes -> 16-byte aligned!)
       a.push(Asm::R8)
       a.push(Asm::R9)
       a.push(Asm::R10)
       a.push(Asm::R11)
-      a.sub_imm(Asm::RSP, 8)
+      a.push(Asm::RBP)
+      a.mov(Asm::RBP, Asm::RSP)
+      a.and_imm8(Asm::RSP, -16_i8)
       a.mov(Asm::RDI, REG_CTX)
       a.mov_load64(Asm::RAX, REG_CTX, OFF_YIELD_FN)
       a.call_reg(Asm::RAX)
-      a.mov_imm32(REG_FUEL, FUEL_REFILL.to_u32)
-      a.add_imm(Asm::RSP, 8)
+      a.mov(Asm::RSP, Asm::RBP)
+      a.pop(Asm::RBP)
       a.pop(Asm::R11)
       a.pop(Asm::R10)
       a.pop(Asm::R9)
       a.pop(Asm::R8)
+      a.mov_imm32(REG_FUEL, FUEL_REFILL.to_u32)
       a.ret
 
       # --- Trap Stubs ---
