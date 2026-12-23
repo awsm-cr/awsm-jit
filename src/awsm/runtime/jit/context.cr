@@ -17,6 +17,11 @@ module Awsm::Runtime::JIT
   # Architecture-independent C-ABI context struct passed as the 1st argument
   # (`X0` on AArch64, `RDI` on System V AMD64 x86_64) to JIT-compiled functions.
   # Field offsets are fixed and referenced directly by emitted machine code.
+  # Helper op_idx high-bit tags for JIT -> RuntimeHelper trampoline dispatch
+  HELPER_TAG_HOST_CALL = 0x8000_0000_u32 # low 31 bits = module func_idx
+  HELPER_TAG_TRY_PUSH  = 0x4000_0000_u32 # low 30 bits = try_table_idx
+  HELPER_TAG_TRY_POP   = 0x4000_FFFF_u32
+
   struct JitContext
     property mem_base : Pointer(UInt8)           # offset 0
     property mem_size : UInt64                   # offset 8
@@ -27,7 +32,7 @@ module Awsm::Runtime::JIT
     property trap_code : Int32                   # offset 48
     property call_depth : Int32                  # offset 52
     property max_call_depth : Int32              # offset 56
-    property _pad : Int32 = 0                    # offset 60
+    property catch_target_pc : Int32 = -1        # offset 60 (-1 = no exception caught; >=0 = bytecode PC to jump to)
     property func_table : Pointer(Pointer(Void)) # offset 64
     property func_table_size : UInt32            # offset 72
     property _pad2 : UInt32 = 0_u32              # offset 76

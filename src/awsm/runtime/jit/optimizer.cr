@@ -84,6 +84,11 @@ module Awsm::Runtime::JIT
           compiled.br_tables[op.a].each do |t|
             targets.unsafe_put(t, true) if t >= 0 && t <= n
           end
+        elsif op.op.try_push?
+          has_jumps = true
+          compiled.try_tables[op.a].each do |c|
+            targets.unsafe_put(c.target_pc, true) if c.target_pc >= 0 && c.target_pc <= n
+          end
         end
         j += 1
       end
@@ -321,6 +326,7 @@ module Awsm::Runtime::JIT
       end
 
       new_br_tables = compiled.br_tables.empty? ? compiled.br_tables : compiled.br_tables.map { |tbl| tbl.map { |t| old_to_new.unsafe_fetch(t) } }
+      new_try_tables = compiled.try_tables.empty? ? compiled.try_tables : compiled.try_tables.map { |tbl| tbl.map { |c| TryCatchEntry.new(c.kind, c.tag_idx, old_to_new.unsafe_fetch(c.target_pc)) } }
 
       CompiledFunction.new(
         ops: result.to_unsafe.to_slice(result.size),
@@ -330,7 +336,8 @@ module Awsm::Runtime::JIT
         result_types: compiled.result_types,
         local_types: compiled.local_types,
         br_tables: new_br_tables,
-        helper_ops: compiled.helper_ops
+        helper_ops: compiled.helper_ops,
+        try_tables: new_try_tables
       )
     end
   end

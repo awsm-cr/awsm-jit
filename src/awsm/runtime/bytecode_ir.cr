@@ -17,6 +17,8 @@ module Awsm::Runtime
     Select
     MemorySize    # push memory 0 size in 64KiB pages
     RuntimeHelper # a = index into CompiledFunction#helper_ops (trampoline to runtime helper)
+    TryPush       # a = index into CompiledFunction#try_tables
+    TryPop        # pop innermost try_table catch frame
 
     # Locals & Globals
     LocalGet  # push locals[a]
@@ -188,6 +190,16 @@ module Awsm::Runtime
     end
   end
 
+  # Catch clause entry for a TryTable in flat bytecode
+  struct TryCatchEntry
+    getter kind : UInt8 # 0=catch, 1=catch_ref, 2=catch_all, 3=catch_all_ref
+    getter tag_idx : UInt32
+    property target_pc : Int32
+
+    def initialize(@kind : UInt8, @tag_idx : UInt32, @target_pc : Int32 = 0)
+    end
+  end
+
   # Compiled flat bytecode for a single WasmFunction
   class CompiledFunction
     getter ops : Slice(FlatOp)
@@ -198,12 +210,14 @@ module Awsm::Runtime
     getter local_types : Array(Types::ValueType)
     getter br_tables : Array(Array(Int32))
     getter helper_ops : Array(AST::Instruction)
+    getter try_tables : Array(Array(TryCatchEntry))
 
     def initialize(@ops : Slice(FlatOp), @param_count : Int32, @local_count : Int32,
                    @result_count : Int32, @result_types : Array(Types::ValueType),
                    @local_types : Array(Types::ValueType) = [] of Types::ValueType,
                    @br_tables : Array(Array(Int32)) = [] of Array(Int32),
-                   @helper_ops : Array(AST::Instruction) = [] of AST::Instruction)
+                   @helper_ops : Array(AST::Instruction) = [] of AST::Instruction,
+                   @try_tables : Array(Array(TryCatchEntry)) = [] of Array(TryCatchEntry))
     end
   end
 
@@ -216,32 +230,27 @@ module Awsm::Runtime
       property target_pc : Int32
       property patch_indices : Array(Int32)
       property br_table_patches : Array({Int32, Int32}) # {table_idx, entry_idx}
+      property try_patches : Array({Int32, Int32})      # {try_idx, clause_idx}
 
       def initialize(@is_loop : Bool, @target_pc : Int32 = -1)
         @patch_indices = [] of Int32
         @br_table_patches = [] of {Int32, Int32}
+        @try_patches = [] of {Int32, Int32}
       end
     end
 
     def self.compile(type : Types::FuncType, code : AST::Function, locals : Array(Types::ValueType)) : CompiledFunction?
-      # Only compile scalar (i32/i64/f32/f64) functions
-      locals.each do |t|
-        return nil unless t.i32? || t.i64? || t.f32? || t.f64?
-      end
-      type.results.types.each do |t|
-        return nil unless t.i32? || t.i64? || t.f32? || t.f64?
-      end
-
       ops = [] of FlatOp
       br_tables = [] of Array(Int32)
       helper_ops = [] of AST::Instruction
+      try_tables = [] of Array(TryCatchEntry)
       labels = [LabelInfo.new(is_loop: false)] # Function-level label
 
-      return nil unless emit_block(code.body, ops, labels, br_tables, helper_ops)
+      return nil unless emit_block(code.body, ops, labels, br_tables, helper_ops, try_tables)
 
       # Patch function-level exit jumps
       end_pc = ops.size
-      patch_label(labels[0], end_pc, ops, br_tables)
+      patch_label(labels[0], end_pc, ops, br_tables, try_tables)
       ops << FlatOp.new(FlatOpKind::Return)
 
       CompiledFunction.new(
@@ -252,11 +261,12 @@ module Awsm::Runtime
         result_types: type.results.types,
         local_types: locals,
         br_tables: br_tables,
-        helper_ops: helper_ops
+        helper_ops: helper_ops,
+        try_tables: try_tables
       )
     end
 
-    private def self.patch_label(lbl : LabelInfo, end_pc : Int32, ops : Array(FlatOp), br_tables : Array(Array(Int32))) : Nil
+    private def self.patch_label(lbl : LabelInfo, end_pc : Int32, ops : Array(FlatOp), br_tables : Array(Array(Int32)), try_tables : Array(Array(TryCatchEntry))) : Nil
       lbl.patch_indices.each do |idx|
         op = ops[idx]
         ops[idx] = FlatOp.new(op.op, end_pc.to_u32, op.b)
@@ -264,16 +274,20 @@ module Awsm::Runtime
       lbl.br_table_patches.each do |tbl_idx, entry_idx|
         br_tables[tbl_idx][entry_idx] = end_pc
       end
+      lbl.try_patches.each do |try_idx, clause_idx|
+        c = try_tables[try_idx][clause_idx]
+        try_tables[try_idx][clause_idx] = TryCatchEntry.new(c.kind, c.tag_idx, end_pc)
+      end
     end
 
-    private def self.emit_block(body : Array(AST::Instruction), ops : Array(FlatOp), labels : Array(LabelInfo), br_tables : Array(Array(Int32)), helper_ops : Array(AST::Instruction)) : Bool
+    private def self.emit_block(body : Array(AST::Instruction), ops : Array(FlatOp), labels : Array(LabelInfo), br_tables : Array(Array(Int32)), helper_ops : Array(AST::Instruction), try_tables : Array(Array(TryCatchEntry))) : Bool
       body.each do |instr|
-        return false unless emit_instr(instr, ops, labels, br_tables, helper_ops)
+        return false unless emit_instr(instr, ops, labels, br_tables, helper_ops, try_tables)
       end
       true
     end
 
-    private def self.emit_instr(instr : AST::Instruction, ops : Array(FlatOp), labels : Array(LabelInfo), br_tables : Array(Array(Int32)), helper_ops : Array(AST::Instruction)) : Bool
+    private def self.emit_instr(instr : AST::Instruction, ops : Array(FlatOp), labels : Array(LabelInfo), br_tables : Array(Array(Int32)), helper_ops : Array(AST::Instruction), try_tables : Array(Array(TryCatchEntry))) : Bool
       case instr
       when AST::I32ConstInstruction
         ops << FlatOp.new(FlatOpKind::Const64, 0_u32, instr.value.unsafe_as(UInt32).to_u64.unsafe_as(Int64))
@@ -293,33 +307,30 @@ module Awsm::Runtime
         else                   return false
         end
       when AST::BlockInstruction
-        # Only support simple void or single-value blocks without stack unwinding mismatches
-        return false if instr.block_type.kind.type_index? || instr.block_type.kind.multi_value?
         if instr.opcode.loop?
           loop_start = ops.size
           labels << LabelInfo.new(is_loop: true, target_pc: loop_start)
-          return false unless emit_block(instr.body, ops, labels, br_tables, helper_ops)
+          return false unless emit_block(instr.body, ops, labels, br_tables, helper_ops, try_tables)
           labels.pop
         else # block
           lbl = LabelInfo.new(is_loop: false)
           labels << lbl
-          return false unless emit_block(instr.body, ops, labels, br_tables, helper_ops)
+          return false unless emit_block(instr.body, ops, labels, br_tables, helper_ops, try_tables)
           labels.pop
-          patch_label(lbl, ops.size, ops, br_tables)
+          patch_label(lbl, ops.size, ops, br_tables, try_tables)
         end
       when AST::IfInstruction
-        return false if instr.block_type.kind.type_index? || instr.block_type.kind.multi_value?
         lbl = LabelInfo.new(is_loop: false)
         labels << lbl
         jmp_else_idx = ops.size
         ops << FlatOp.new(FlatOpKind::JumpIfZero, 0_u32)
-        return false unless emit_block(instr.then_body, ops, labels, br_tables, helper_ops)
+        return false unless emit_block(instr.then_body, ops, labels, br_tables, helper_ops, try_tables)
         if else_body = instr.else_body
           jmp_end_idx = ops.size
           ops << FlatOp.new(FlatOpKind::Jump, 0_u32)
           else_pc = ops.size
           ops[jmp_else_idx] = FlatOp.new(FlatOpKind::JumpIfZero, else_pc.to_u32)
-          return false unless emit_block(else_body, ops, labels, br_tables, helper_ops)
+          return false unless emit_block(else_body, ops, labels, br_tables, helper_ops, try_tables)
           end_pc = ops.size
           ops[jmp_end_idx] = FlatOp.new(FlatOpKind::Jump, end_pc.to_u32)
         else
@@ -327,7 +338,35 @@ module Awsm::Runtime
           ops[jmp_else_idx] = FlatOp.new(FlatOpKind::JumpIfZero, end_pc.to_u32)
         end
         labels.pop
-        patch_label(lbl, end_pc, ops, br_tables)
+        patch_label(lbl, end_pc, ops, br_tables, try_tables)
+      when AST::TryTableInstruction
+        try_idx = try_tables.size
+        clauses = Array(TryCatchEntry).new(instr.catches.size)
+        instr.catches.each_with_index do |c, ci|
+          ckind = case c.kind
+                  when .catch?         then 0_u8
+                  when .catch_ref?     then 1_u8
+                  when .catch_all?     then 2_u8
+                  when .catch_all_ref? then 3_u8
+                  else                      0_u8
+                  end
+          depth = c.label_idx.to_i32
+          target_lbl = labels[labels.size - 1 - depth]
+          if target_lbl.is_loop
+            clauses << TryCatchEntry.new(ckind, c.tag_idx || 0_u32, target_lbl.target_pc)
+          else
+            clauses << TryCatchEntry.new(ckind, c.tag_idx || 0_u32, 0)
+            target_lbl.try_patches << {try_idx, ci}
+          end
+        end
+        try_tables << clauses
+        ops << FlatOp.new(FlatOpKind::TryPush, try_idx.to_u32)
+        lbl = LabelInfo.new(is_loop: false)
+        labels << lbl
+        return false unless emit_block(instr.body, ops, labels, br_tables, helper_ops, try_tables)
+        labels.pop
+        patch_label(lbl, ops.size, ops, br_tables, try_tables)
+        ops << FlatOp.new(FlatOpKind::TryPop)
       when AST::BrInstruction
         depth = instr.label_idx.to_i32
         return false if depth >= labels.size
@@ -377,7 +416,12 @@ module Awsm::Runtime
       when AST::ReturnCallInstruction
         ops << FlatOp.new(FlatOpKind::ReturnCall, instr.func_idx)
       when AST::MemoryInstruction
-        return false if instr.memarg.mem_idx != 0
+        if instr.memarg.mem_idx != 0
+          hidx = helper_ops.size
+          helper_ops << instr
+          ops << FlatOp.new(FlatOpKind::RuntimeHelper, hidx.to_u32)
+          return true
+        end
         off = instr.memarg.offset.unsafe_as(Int64)
         kind = case instr.opcode
                when .i32_load?     then FlatOpKind::I32Load
@@ -426,7 +470,6 @@ module Awsm::Runtime
                when .i32_ge_u?          then FlatOpKind::I32GeU
                when .i32_clz?           then FlatOpKind::I32Clz
                when .i32_ctz?           then FlatOpKind::I32Ctz
-               when .i32_popcnt?        then FlatOpKind::I32Popcnt
                when .i32_add?           then FlatOpKind::I32Add
                when .i32_sub?           then FlatOpKind::I32Sub
                when .i32_mul?           then FlatOpKind::I32Mul
@@ -455,7 +498,6 @@ module Awsm::Runtime
                when .i64_ge_u?          then FlatOpKind::I64GeU
                when .i64_clz?           then FlatOpKind::I64Clz
                when .i64_ctz?           then FlatOpKind::I64Ctz
-               when .i64_popcnt?        then FlatOpKind::I64Popcnt
                when .i64_add?           then FlatOpKind::I64Add
                when .i64_sub?           then FlatOpKind::I64Sub
                when .i64_mul?           then FlatOpKind::I64Mul
@@ -519,19 +561,11 @@ module Awsm::Runtime
                end
         ops << FlatOp.new(kind)
       else
-        # Lower store/host/bulk-memory/table/call_indirect instructions via JIT RuntimeHelper trampoline!
-        case instr
-        when AST::MemoryCopyInstruction, AST::MemoryFillInstruction, AST::MemoryInitInstruction,
-             AST::DataDropInstruction, AST::CallIndirectInstruction,
-             AST::TableInstruction, AST::TableInitInstruction, AST::TableCopyInstruction,
-             AST::TableGrowInstruction, AST::TableSizeInstruction, AST::TableFillInstruction,
-             AST::ElemDropInstruction
-          hidx = helper_ops.size
-          helper_ops << instr
-          ops << FlatOp.new(FlatOpKind::RuntimeHelper, hidx.to_u32)
-        else
-          return false
-        end
+        # Lower ALL remaining Wasm 1.0/2.0/3.0 instructions (bulk memory, tables, call_indirect,
+        # call_ref, SIMD v128, WasmGC, ref.*, throw/throw_ref, etc.) via JIT RuntimeHelper trampoline!
+        hidx = helper_ops.size
+        helper_ops << instr
+        ops << FlatOp.new(FlatOpKind::RuntimeHelper, hidx.to_u32)
       end
       true
     end

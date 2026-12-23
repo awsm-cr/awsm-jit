@@ -44,20 +44,21 @@ module Awsm::Runtime::JIT
     ]
 
     # Context field byte offsets (matches JitContext in context.cr)
-    OFF_MEM_BASE    =   0
-    OFF_MEM_SIZE    =   8
-    OFF_STACK_PTR   =  16
-    OFF_LOCALS_PTR  =  24
-    OFF_YIELD_FN    =  32
-    OFF_FUEL        =  40
-    OFF_TRAP_CODE   =  48
-    OFF_CALL_DEPTH  =  52
-    OFF_MAX_DEPTH   =  56
-    OFF_FUNC_TABLE  =  64
-    OFF_GLOBALS_PTR =  80
-    OFF_GAS_USED    =  96
-    OFF_GAS_LIMIT   = 104
-    OFF_HELPER_FN   = 112
+    OFF_MEM_BASE        =   0
+    OFF_MEM_SIZE        =   8
+    OFF_STACK_PTR       =  16
+    OFF_LOCALS_PTR      =  24
+    OFF_YIELD_FN        =  32
+    OFF_FUEL            =  40
+    OFF_TRAP_CODE       =  48
+    OFF_CALL_DEPTH      =  52
+    OFF_MAX_DEPTH       =  56
+    OFF_CATCH_TARGET_PC =  60
+    OFF_FUNC_TABLE      =  64
+    OFF_GLOBALS_PTR     =  80
+    OFF_GAS_USED        =  96
+    OFF_GAS_LIMIT       = 104
+    OFF_HELPER_FN       = 112
 
     @[AlwaysInline]
     private def self.op_gas_weight(op : FlatOpKind, is_trailing_return : Bool) : UInt32
@@ -202,6 +203,7 @@ module Awsm::Runtime::JIT
       tier : Tier = Tier::Baseline,
       module_func_sigs : Array({Int32, Int32})? = nil,
       gas_metering : Bool = false,
+      memory64 : Bool = false,
     ) : CompiledJitFunction?
       return nil unless supported?
       return nil if compiled.local_count > 256 # Keep scaled offsets within imm12
@@ -245,6 +247,20 @@ module Awsm::Runtime::JIT
         when .br_table?
           effective.br_tables[instr.a].each do |t|
             jump_targets[t] = true if t >= 0 && t <= ops.size
+          end
+        when .try_push?
+          effective.try_tables[instr.a].each do |c|
+            jump_targets[c.target_pc] = true if c.target_pc >= 0 && c.target_pc <= ops.size
+          end
+        end
+      end
+
+      # Collect unique catch landing PCs if this function uses try_table
+      catch_pcs = [] of Int32
+      unless effective.try_tables.empty?
+        effective.try_tables.each do |tbl|
+          tbl.each do |c|
+            catch_pcs << c.target_pc unless catch_pcs.includes?(c.target_pc)
           end
         end
       end
@@ -343,8 +359,13 @@ module Awsm::Runtime::JIT
         case instr.op
         when .nop?, .reinterpret_nop?
           # Emit nothing!
-        when .runtime_helper?
+        when .runtime_helper?, .try_push?, .try_pop?
           tos.flush
+          helper_arg = case instr.op
+                       when .try_push? then HELPER_TAG_TRY_PUSH | instr.a
+                       when .try_pop?  then HELPER_TAG_TRY_POP
+                       else                 instr.a
+                       end
           effective.local_count.times do |li|
             if r = gpr_map[li]
               a.str(r, REG_LOCALS, li * 8) if r != Asm::X27 && r != Asm::X28
@@ -355,7 +376,7 @@ module Awsm::Runtime::JIT
           a.str(REG_FUEL, REG_CTX, OFF_FUEL)
           a.str_w(REG_DEPTH, REG_CTX, OFF_CALL_DEPTH)
           a.mov(Asm::X0, REG_CTX)
-          a.mov_imm32(Asm::X1, instr.a)
+          a.mov_imm32(Asm::X1, helper_arg)
           a.ldr(Asm::X2, REG_CTX, OFF_HELPER_FN)
           a.blr(Asm::X2)
           a.ldr(REG_VSP, REG_CTX, OFF_STACK_PTR)
@@ -366,6 +387,22 @@ module Awsm::Runtime::JIT
             if r = gpr_map[li]
               a.ldr(r, REG_LOCALS, li * 8) if r != Asm::X27 && r != Asm::X28
             end
+          end
+          # If an exception was caught by a try_table in this function, jump to its landing pad!
+          unless catch_pcs.empty?
+            a.ldr_w(Asm::X0, REG_CTX, OFF_CATCH_TARGET_PC)
+            a.mov_imm32(Asm::X1, 0xFFFF_FFFF_u32)
+            a.cmp_w(Asm::X0, Asm::X1)
+            skip_catch = a.pos
+            a.b_cond(Cond::EQ, 0)
+            a.str_w(Asm::X1, REG_CTX, OFF_CATCH_TARGET_PC) # reset to -1
+            catch_pcs.each do |cpc|
+              a.mov_imm32(Asm::X1, cpc.to_u32)
+              a.cmp_w(Asm::X0, Asm::X1)
+              branch_patches << {a.pos, cpc, :b_cond, Cond::EQ, 0_u32}
+              a.b_cond(Cond::EQ, 0)
+            end
+            a.patch_b_cond(skip_catch, Cond::EQ, a.pos)
           end
           a.ldr_w(Asm::X0, REG_CTX, OFF_TRAP_CODE)
           skip_trap = a.pos
@@ -1050,7 +1087,7 @@ module Awsm::Runtime::JIT
         when .i32_load?, .f32_load?, .i64_load32_u?
           offset = instr.b.unsafe_as(UInt64)
           tos.pop_gpr(Asm::X0)
-          a.mov_w(Asm::X0, Asm::X0)
+          a.mov_w(Asm::X0, Asm::X0) unless memory64
           if offset != 0
             a.mov_imm64(Asm::X2, offset)
             a.add(Asm::X0, Asm::X0, Asm::X2)
@@ -1079,7 +1116,7 @@ module Awsm::Runtime::JIT
           offset = instr.b.unsafe_as(UInt64)
           tos.pop_gpr(Asm::X1) # value
           tos.pop_gpr(Asm::X0) # base
-          a.mov_w(Asm::X0, Asm::X0)
+          a.mov_w(Asm::X0, Asm::X0) unless memory64
           if offset != 0
             a.mov_imm64(Asm::X2, offset)
             a.add(Asm::X0, Asm::X0, Asm::X2)
@@ -1276,10 +1313,9 @@ module Awsm::Runtime::JIT
             return_patches << a.pos
             a.b(0)
             a.patch_cbz_w(skip_trap, Asm::X0, a.pos)
-          elsif module_func_sigs && instr.a < module_func_sigs.size
+          elsif module_func_sigs && instr.a < module_func_sigs.size && module_func_sigs[instr.a][0] >= 0 && module_func_sigs[instr.a][1] <= 256
             # Cross-function native JIT call via JitContext#func_table[fidx]
             callee_params, callee_locals = module_func_sigs[instr.a]
-            return nil if callee_params < 0 || callee_locals > 256
 
             a.cmp(REG_DEPTH, REG_MAX_DEPTH)
             trap_patches << {a.pos, TrapCode::CallStackOverflow, Cond::GE, 0_u32}
@@ -1349,40 +1385,89 @@ module Awsm::Runtime::JIT
             a.b(0)
             a.patch_cbz_w(skip_trap, Asm::X0, a.pos)
           else
-            return nil
+            # Host import or external Wasm function call via RuntimeHelper trampoline!
+            a.cmp(REG_DEPTH, REG_MAX_DEPTH)
+            trap_patches << {a.pos, TrapCode::CallStackOverflow, Cond::GE, 0_u32}
+            a.b_cond(Cond::GE, 0)
+            a.add_imm(REG_DEPTH, REG_DEPTH, 1_u32)
+            effective.local_count.times do |li|
+              if r = gpr_map[li]
+                a.str(r, REG_LOCALS, li * 8) if r != Asm::X27 && r != Asm::X28
+              end
+            end
+            a.str(REG_VSP, REG_CTX, OFF_STACK_PTR)
+            a.str(REG_LOCALS, REG_CTX, OFF_LOCALS_PTR)
+            a.str(REG_FUEL, REG_CTX, OFF_FUEL)
+            a.str_w(REG_DEPTH, REG_CTX, OFF_CALL_DEPTH)
+            a.mov(Asm::X0, REG_CTX)
+            a.mov_imm32(Asm::X1, HELPER_TAG_HOST_CALL | instr.a)
+            a.ldr(Asm::X2, REG_CTX, OFF_HELPER_FN)
+            a.blr(Asm::X2)
+            a.ldr(REG_VSP, REG_CTX, OFF_STACK_PTR)
+            a.ldr(REG_MEM_BASE, REG_CTX, OFF_MEM_BASE)
+            a.ldr(REG_MEM_SIZE, REG_CTX, OFF_MEM_SIZE)
+            a.ldr(REG_FUEL, REG_CTX, OFF_FUEL)
+            a.sub_imm(REG_DEPTH, REG_DEPTH, 1_u32)
+            a.str_w(REG_DEPTH, REG_CTX, OFF_CALL_DEPTH)
+            effective.local_count.times do |li|
+              if r = gpr_map[li]
+                a.ldr(r, REG_LOCALS, li * 8) if r != Asm::X27 && r != Asm::X28
+              end
+            end
+            a.ldr_w(Asm::X0, REG_CTX, OFF_TRAP_CODE)
+            skip_trap = a.pos
+            a.cbz_w(Asm::X0, 0)
+            return_patches << a.pos
+            a.b(0)
+            a.patch_cbz_w(skip_trap, Asm::X0, a.pos)
           end
 
           # --- Direct Self Tail-Call (O(1) stack space, native `b`, cooperative yield!) ---
         when .return_call?
-          return nil unless self_func_idx && instr.a == self_func_idx
           tos.flush
-          a.subs_imm(REG_FUEL, REG_FUEL, 1_u32)
-          skip_yield = a.pos
-          a.b_cond(Cond::GT, 0)
-          yield_patches << a.pos
-          a.bl(0)
-          a.patch_b_cond(skip_yield, Cond::GT, a.pos)
+          if self_func_idx && instr.a == self_func_idx
+            a.subs_imm(REG_FUEL, REG_FUEL, 1_u32)
+            skip_yield = a.pos
+            a.b_cond(Cond::GT, 0)
+            yield_patches << a.pos
+            a.bl(0)
+            a.patch_b_cond(skip_yield, Cond::GT, a.pos)
 
-          (effective.param_count - 1).downto(0) do |pi|
-            if r = gpr_map[pi]
-              a.ldr_pre(r, REG_VSP, -8)
-            elsif d = fpr_map[pi]
-              a.ldr_d_pre(d, REG_VSP, -8)
-            else
-              a.ldr_pre(Asm::X0, REG_VSP, -8)
-              a.str(Asm::X0, REG_LOCALS, pi * 8)
+            (effective.param_count - 1).downto(0) do |pi|
+              if r = gpr_map[pi]
+                a.ldr_pre(r, REG_VSP, -8)
+              elsif d = fpr_map[pi]
+                a.ldr_d_pre(d, REG_VSP, -8)
+              else
+                a.ldr_pre(Asm::X0, REG_VSP, -8)
+                a.str(Asm::X0, REG_LOCALS, pi * 8)
+              end
             end
-          end
-          (effective.param_count...effective.local_count).each do |li|
-            if r = gpr_map[li]
-              a.movz(r, 0_u32, 0_u32)
-            elsif d = fpr_map[li]
-              a.fmov_d_from_x(d, Asm::XZR)
-            else
-              a.str(Asm::XZR, REG_LOCALS, li * 8)
+            (effective.param_count...effective.local_count).each do |li|
+              if r = gpr_map[li]
+                a.movz(r, 0_u32, 0_u32)
+              elsif d = fpr_map[li]
+                a.fmov_d_from_x(d, Asm::XZR)
+              else
+                a.str(Asm::XZR, REG_LOCALS, li * 8)
+              end
             end
+            a.b(body_tail_entry - a.pos)
+          else
+            # Non-self tail call via RuntimeHelper trampoline + return
+            a.str(REG_VSP, REG_CTX, OFF_STACK_PTR)
+            a.str(REG_LOCALS, REG_CTX, OFF_LOCALS_PTR)
+            a.str(REG_FUEL, REG_CTX, OFF_FUEL)
+            a.str_w(REG_DEPTH, REG_CTX, OFF_CALL_DEPTH)
+            a.mov(Asm::X0, REG_CTX)
+            a.mov_imm32(Asm::X1, HELPER_TAG_HOST_CALL | instr.a)
+            a.ldr(Asm::X2, REG_CTX, OFF_HELPER_FN)
+            a.blr(Asm::X2)
+            a.ldr(REG_VSP, REG_CTX, OFF_STACK_PTR)
+            a.ldr(REG_FUEL, REG_CTX, OFF_FUEL)
+            return_patches << a.pos
+            a.b(0)
           end
-          a.b(body_tail_entry - a.pos)
         else
           return nil
         end

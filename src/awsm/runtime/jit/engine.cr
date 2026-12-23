@@ -71,11 +71,12 @@ module Awsm::Runtime::JIT
       tier : Tier = Tier::Baseline,
       module_func_sigs : Array({Int32, Int32})? = nil,
       gas_metering : Bool = false,
+      memory64 : Bool = false,
     ) : CompiledJitFunction?
       {% if flag?(:aarch64) %}
-        AArch64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs, gas_metering)
+        AArch64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs, gas_metering, memory64)
       {% elsif flag?(:x86_64) %}
-        X86_64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs, gas_metering)
+        X86_64Compiler.compile(compiled, self_func_idx, tier, module_func_sigs, gas_metering, memory64)
       {% else %}
         nil
       {% end %}
@@ -99,6 +100,7 @@ module Awsm::Runtime::JIT
       gas_used_out : Pointer(UInt64) = Pointer(UInt64).null,
       helper_fn : Pointer(Void) = Pointer(Void).null,
       helper_data : Pointer(Void) = Pointer(Void).null,
+      initial_call_depth : Int32 = 0,
     ) : Array(Value)
       scratch, pooled = acquire_scratch
       stack = scratch.stack
@@ -125,7 +127,7 @@ module Awsm::Runtime::JIT
           yield_fn: COOPERATIVE_YIELD_FN.pointer,
           fuel: config.fuel_slice,
           trap_code: 0,
-          call_depth: 0,
+          call_depth: initial_call_depth,
           max_call_depth: max_call_depth,
           func_table: func_table,
           func_table_size: func_table_size,

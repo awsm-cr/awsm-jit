@@ -36,20 +36,21 @@ module Awsm::Runtime::JIT
     GPR_POOL = StaticArray[Asm::R8, Asm::R9, Asm::R10, Asm::R11]
     FPR_POOL = StaticArray[Asm::XMM2, Asm::XMM3, Asm::XMM4, Asm::XMM5, Asm::XMM6]
 
-    OFF_MEM_BASE    =   0
-    OFF_MEM_SIZE    =   8
-    OFF_STACK_PTR   =  16
-    OFF_LOCALS_PTR  =  24
-    OFF_YIELD_FN    =  32
-    OFF_FUEL        =  40
-    OFF_TRAP_CODE   =  48
-    OFF_CALL_DEPTH  =  52
-    OFF_MAX_DEPTH   =  56
-    OFF_FUNC_TABLE  =  64
-    OFF_GLOBALS_PTR =  80
-    OFF_GAS_USED    =  96
-    OFF_GAS_LIMIT   = 104
-    OFF_HELPER_FN   = 112
+    OFF_MEM_BASE        =   0
+    OFF_MEM_SIZE        =   8
+    OFF_STACK_PTR       =  16
+    OFF_LOCALS_PTR      =  24
+    OFF_YIELD_FN        =  32
+    OFF_FUEL            =  40
+    OFF_TRAP_CODE       =  48
+    OFF_CALL_DEPTH      =  52
+    OFF_MAX_DEPTH       =  56
+    OFF_CATCH_TARGET_PC =  60
+    OFF_FUNC_TABLE      =  64
+    OFF_GLOBALS_PTR     =  80
+    OFF_GAS_USED        =  96
+    OFF_GAS_LIMIT       = 104
+    OFF_HELPER_FN       = 112
 
     @[AlwaysInline]
     private def self.op_gas_weight(op : FlatOpKind, is_trailing_return : Bool) : Int32
@@ -209,6 +210,7 @@ module Awsm::Runtime::JIT
       tier : Tier = Tier::Baseline,
       module_func_sigs : Array({Int32, Int32})? = nil,
       gas_metering : Bool = false,
+      memory64 : Bool = false,
     ) : Bytes?
       return nil if compiled.local_count > 256
 
@@ -251,6 +253,19 @@ module Awsm::Runtime::JIT
         when .br_table?
           effective.br_tables[instr.a].each do |t|
             jump_targets[t] = true if t >= 0 && t <= ops.size
+          end
+        when .try_push?
+          effective.try_tables[instr.a].each do |c|
+            jump_targets[c.target_pc] = true if c.target_pc >= 0 && c.target_pc <= ops.size
+          end
+        end
+      end
+
+      catch_pcs = [] of Int32
+      unless effective.try_tables.empty?
+        effective.try_tables.each do |tbl|
+          tbl.each do |c|
+            catch_pcs << c.target_pc unless catch_pcs.includes?(c.target_pc)
           end
         end
       end
@@ -325,8 +340,13 @@ module Awsm::Runtime::JIT
         case instr.op
         when .nop?, .reinterpret_nop?
           # no-op
-        when .runtime_helper?
+        when .runtime_helper?, .try_push?, .try_pop?
           tos.flush
+          helper_arg = case instr.op
+                       when .try_push? then HELPER_TAG_TRY_PUSH | instr.a
+                       when .try_pop?  then HELPER_TAG_TRY_POP
+                       else                 instr.a
+                       end
           effective.local_count.times do |li|
             if r = gpr_map[li]
               a.mov_store64(REG_LOCALS, li * 8, r)
@@ -341,7 +361,7 @@ module Awsm::Runtime::JIT
           a.mov(Asm::RBP, Asm::RSP)
           a.and_imm8(Asm::RSP, -16_i8)
           a.mov(Asm::RDI, REG_CTX)
-          a.mov_imm32(Asm::RSI, instr.a)
+          a.mov_imm32(Asm::RSI, helper_arg)
           a.mov_load64(Asm::RAX, REG_CTX, OFF_HELPER_FN)
           a.call_reg(Asm::RAX)
           a.mov(Asm::RSP, Asm::RBP)
@@ -355,6 +375,18 @@ module Awsm::Runtime::JIT
             elsif d = fpr_map[li]
               a.movsd_load(d, REG_LOCALS, li * 8)
             end
+          end
+          unless catch_pcs.empty?
+            a.mov_load32(Asm::RAX, REG_CTX, OFF_CATCH_TARGET_PC)
+            a.cmp_w_imm(Asm::RAX, -1)
+            skip_catch = a.jcc_rel32(Cond::E, 0)
+            a.mov_imm32(Asm::RCX, 0xFFFF_FFFF_u32)
+            a.mov_store32(REG_CTX, OFF_CATCH_TARGET_PC, Asm::RCX)
+            catch_pcs.each do |cpc|
+              a.cmp_w_imm(Asm::RAX, cpc)
+              branch_patches << {a.jcc_rel32(Cond::E, 0), cpc}
+            end
+            a.patch_rel32(skip_catch, a.pos)
           end
           a.mov_load32(Asm::RAX, REG_CTX, OFF_TRAP_CODE)
           a.test_w(Asm::RAX, Asm::RAX)
@@ -1037,7 +1069,7 @@ module Awsm::Runtime::JIT
           # --- Sandboxed Linear Memory Load/Store ---
         when .i32_load?, .f32_load?, .i64_load32_u?
           offset = instr.b.unsafe_as(UInt64)
-          tos.pop_gpr32(Asm::RAX)
+          memory64 ? tos.pop_gpr(Asm::RAX) : tos.pop_gpr32(Asm::RAX)
           if offset != 0
             a.mov_imm64(Asm::RCX, offset)
             a.add(Asm::RAX, Asm::RCX)
@@ -1065,8 +1097,8 @@ module Awsm::Runtime::JIT
           tos.kind = TosKind::Gpr
         when .i32_store?, .f32_store?, .i64_store32?
           offset = instr.b.unsafe_as(UInt64)
-          tos.pop_gpr32(Asm::RSI) # value
-          tos.pop_gpr32(Asm::RAX) # base
+          tos.pop_gpr32(Asm::RSI)                                    # value
+          memory64 ? tos.pop_gpr(Asm::RAX) : tos.pop_gpr32(Asm::RAX) # base
           if offset != 0
             a.mov_imm64(Asm::RCX, offset)
             a.add(Asm::RAX, Asm::RCX)
@@ -1269,9 +1301,8 @@ module Awsm::Runtime::JIT
             skip_trap = a.jcc_rel32(Cond::E, 0)
             return_patches << a.jmp_rel32(0)
             a.patch_rel32(skip_trap, a.pos)
-          elsif module_func_sigs && instr.a < module_func_sigs.size
+          elsif module_func_sigs && instr.a < module_func_sigs.size && module_func_sigs[instr.a][0] >= 0 && module_func_sigs[instr.a][1] <= 256
             callee_params, callee_locals = module_func_sigs[instr.a]
-            return nil if callee_params < 0 || callee_locals > 256
 
             a.mov_load32(Asm::RAX, REG_CTX, OFF_CALL_DEPTH)
             a.mov_load32(Asm::RCX, REG_CTX, OFF_MAX_DEPTH)
@@ -1348,42 +1379,102 @@ module Awsm::Runtime::JIT
             return_patches << a.jmp_rel32(0)
             a.patch_rel32(skip_trap, a.pos)
           else
-            return nil
+            # Host import or external function call via RuntimeHelper trampoline!
+            a.mov_load32(Asm::RAX, REG_CTX, OFF_CALL_DEPTH)
+            a.mov_load32(Asm::RCX, REG_CTX, OFF_MAX_DEPTH)
+            a.cmp_w(Asm::RAX, Asm::RCX)
+            trap_patches << {a.jcc_rel32(Cond::GE, 0), TrapCode::CallStackOverflow}
+            a.add_imm(Asm::RAX, 1)
+            a.mov_store32(REG_CTX, OFF_CALL_DEPTH, Asm::RAX)
+            effective.local_count.times do |li|
+              if r = gpr_map[li]
+                a.mov_store64(REG_LOCALS, li * 8, r)
+              elsif d = fpr_map[li]
+                a.movsd_store(REG_LOCALS, li * 8, d)
+              end
+            end
+            a.mov_store64(REG_CTX, OFF_STACK_PTR, REG_VSP)
+            a.mov_store64(REG_CTX, OFF_LOCALS_PTR, REG_LOCALS)
+            a.mov_store64(REG_CTX, OFF_FUEL, REG_FUEL)
+            a.push(Asm::RBP)
+            a.mov(Asm::RBP, Asm::RSP)
+            a.and_imm8(Asm::RSP, -16_i8)
+            a.mov(Asm::RDI, REG_CTX)
+            a.mov_imm32(Asm::RSI, HELPER_TAG_HOST_CALL | instr.a)
+            a.mov_load64(Asm::RAX, REG_CTX, OFF_HELPER_FN)
+            a.call_reg(Asm::RAX)
+            a.mov(Asm::RSP, Asm::RBP)
+            a.pop(Asm::RBP)
+            a.mov_load64(REG_VSP, REG_CTX, OFF_STACK_PTR)
+            a.mov_load64(REG_MEM_BASE, REG_CTX, OFF_MEM_BASE)
+            a.mov_load64(REG_FUEL, REG_CTX, OFF_FUEL)
+            effective.local_count.times do |li|
+              if r = gpr_map[li]
+                a.mov_load64(r, REG_LOCALS, li * 8)
+              elsif d = fpr_map[li]
+                a.movsd_load(d, REG_LOCALS, li * 8)
+              end
+            end
+            a.mov_load32(Asm::RAX, REG_CTX, OFF_CALL_DEPTH)
+            a.sub_imm(Asm::RAX, 1)
+            a.mov_store32(REG_CTX, OFF_CALL_DEPTH, Asm::RAX)
+            a.mov_load32(Asm::RAX, REG_CTX, OFF_TRAP_CODE)
+            a.test_w(Asm::RAX, Asm::RAX)
+            skip_trap = a.jcc_rel32(Cond::E, 0)
+            return_patches << a.jmp_rel32(0)
+            a.patch_rel32(skip_trap, a.pos)
           end
 
           # --- Direct Self Tail-Call (O(1) stack, native `jmp`, cooperative yield!) ---
         when .return_call?
-          return nil unless self_func_idx && instr.a == self_func_idx
           tos.flush
-          a.sub_imm(REG_FUEL, 1)
-          skip_yield = a.jcc_rel32(Cond::G, 0)
-          yield_patches << a.call_rel32(0)
-          a.patch_rel32(skip_yield, a.pos)
+          if self_func_idx && instr.a == self_func_idx
+            a.sub_imm(REG_FUEL, 1)
+            skip_yield = a.jcc_rel32(Cond::G, 0)
+            yield_patches << a.call_rel32(0)
+            a.patch_rel32(skip_yield, a.pos)
 
-          (effective.param_count - 1).downto(0) do |pi|
-            a.sub_imm(REG_VSP, 8)
-            if r = gpr_map[pi]
-              a.mov_load64(r, REG_VSP, 0)
-            elsif d = fpr_map[pi]
-              a.movsd_load(d, REG_VSP, 0)
-            else
-              a.mov_load64(Asm::RAX, REG_VSP, 0)
-              a.mov_store64(REG_LOCALS, pi * 8, Asm::RAX)
+            (effective.param_count - 1).downto(0) do |pi|
+              a.sub_imm(REG_VSP, 8)
+              if r = gpr_map[pi]
+                a.mov_load64(r, REG_VSP, 0)
+              elsif d = fpr_map[pi]
+                a.movsd_load(d, REG_VSP, 0)
+              else
+                a.mov_load64(Asm::RAX, REG_VSP, 0)
+                a.mov_store64(REG_LOCALS, pi * 8, Asm::RAX)
+              end
             end
-          end
-          (effective.param_count...effective.local_count).each do |li|
-            if r = gpr_map[li]
-              a.xor_w(r, r)
-            elsif d = fpr_map[li]
-              a.xor_w(Asm::RAX, Asm::RAX)
-              a.movq_xmm_r64(d, Asm::RAX)
-            else
-              a.xor_w(Asm::RAX, Asm::RAX)
-              a.mov_store64(REG_LOCALS, li * 8, Asm::RAX)
+            (effective.param_count...effective.local_count).each do |li|
+              if r = gpr_map[li]
+                a.xor_w(r, r)
+              elsif d = fpr_map[li]
+                a.xor_w(Asm::RAX, Asm::RAX)
+                a.movq_xmm_r64(d, Asm::RAX)
+              else
+                a.xor_w(Asm::RAX, Asm::RAX)
+                a.mov_store64(REG_LOCALS, li * 8, Asm::RAX)
+              end
             end
+            jmp_self = a.jmp_rel32(0)
+            a.patch_rel32(jmp_self, body_start)
+          else
+            a.mov_store64(REG_CTX, OFF_STACK_PTR, REG_VSP)
+            a.mov_store64(REG_CTX, OFF_LOCALS_PTR, REG_LOCALS)
+            a.mov_store64(REG_CTX, OFF_FUEL, REG_FUEL)
+            a.push(Asm::RBP)
+            a.mov(Asm::RBP, Asm::RSP)
+            a.and_imm8(Asm::RSP, -16_i8)
+            a.mov(Asm::RDI, REG_CTX)
+            a.mov_imm32(Asm::RSI, HELPER_TAG_HOST_CALL | instr.a)
+            a.mov_load64(Asm::RAX, REG_CTX, OFF_HELPER_FN)
+            a.call_reg(Asm::RAX)
+            a.mov(Asm::RSP, Asm::RBP)
+            a.pop(Asm::RBP)
+            a.mov_load64(REG_VSP, REG_CTX, OFF_STACK_PTR)
+            a.mov_load64(REG_FUEL, REG_CTX, OFF_FUEL)
+            return_patches << a.jmp_rel32(0)
           end
-          jmp_self = a.jmp_rel32(0)
-          a.patch_rel32(jmp_self, body_start)
         else
           return nil
         end
@@ -1458,9 +1549,10 @@ module Awsm::Runtime::JIT
       tier : Tier = Tier::Baseline,
       module_func_sigs : Array({Int32, Int32})? = nil,
       gas_metering : Bool = false,
+      memory64 : Bool = false,
     ) : CompiledJitFunction?
       return nil unless supported?
-      bytes = emit_code(compiled, self_func_idx, tier, module_func_sigs, gas_metering)
+      bytes = emit_code(compiled, self_func_idx, tier, module_func_sigs, gas_metering, memory64)
       return nil unless bytes
       buffer = ExecutableBuffer.new(bytes)
       CompiledJitFunction.new(
