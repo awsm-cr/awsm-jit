@@ -1,5 +1,8 @@
 # awsm-jit
 
+> [!WARNING]
+> **Experimental.** The latest release does **not** pass the full WebAssembly 3.0 testsuite, and has known memory-safety bugs. **Do not run untrusted WebAssembly with it.** Progress is tracked by the [conformance suite](https://github.com/awsm-cr/awsm/tree/main/conformance).
+
 [![CI](https://github.com/awsm-cr/awsm-jit/actions/workflows/ci.yml/badge.svg)](https://github.com/awsm-cr/awsm-jit/actions/workflows/ci.yml)
 
 V8-style **2-tier sandboxed, Fiber-cooperative WebAssembly JIT compiler** in pure Crystal targeting **AArch64 (macOS & Linux)** and **x86_64 (Linux & macOS)**, built on [`awsm-asm`](https://github.com/awsm-cr/awsm-asm).
