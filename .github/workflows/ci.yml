@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   pull_request:
-    branches: [main, master]
+    branches: [main]
+  schedule:
+    # Other shards may have changed.
+    - cron: "17 4 * * 1"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -12,55 +15,32 @@ concurrency:
 
 jobs:
   test:
-    name: Test
-    runs-on: ubuntu-latest
-
+    name: Specs (${{ matrix.os }}${{ matrix.flags }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        flags: ["", " -Dmt"]
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
+      - uses: actions/checkout@v4
+      - uses: crystal-lang/install-crystal@v1
         with:
           crystal: latest
-
-      - name: Install dependencies
-        run: shards install
-
-      - name: Run tests
-        run: crystal spec
+      - run: shards install
+      - run: crystal spec${{ matrix.flags }}
 
   format:
-    name: Format Check
+    name: Format check
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
+      - uses: actions/checkout@v4
+      - uses: crystal-lang/install-crystal@v1
         with:
           crystal: latest
+      - run: crystal tool format --check
 
-      - name: Check formatting
-        run: crystal tool format --check
-
-  multi-threading:
-    name: Multi-threading Test
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
-
-      - name: Install dependencies
-        run: shards install
-
-      - name: Run tests with multi-threading
-        run: crystal spec -Dmt
+  conformance:
+    uses: awsm-cr/awsm/.github/workflows/conformance.yml@main
+    with:
+      shard: awsm-jit
