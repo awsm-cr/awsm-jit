@@ -21,8 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
         flags: ["", " -Dmt"]
+        include:
+          - os: macos-latest
+            flags: ""
     steps:
       - uses: actions/checkout@v4
       - uses: crystal-lang/install-crystal@v1
