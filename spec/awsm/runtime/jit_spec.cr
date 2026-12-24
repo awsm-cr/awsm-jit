@@ -13,7 +13,7 @@ describe "Multi-Tier Sandboxed Fiber-Cooperative JIT (AArch64 & x86_64)" do
         )
         WAT
         mod = Awsm::Script::Parser.parse(wat).commands.first.as(Awsm::Script::ModuleCommand).ast_module.not_nil!
-        ft = mod.types[mod.function_types[0]]
+        ft = mod.types.func_type(mod.functions[0].type_idx)
         wf = Awsm::Runtime::Store::WasmFunction.new(ft, mod.functions[0])
         ir = wf.compiled_bytecode.not_nil!
         store = Awsm::Runtime::Store.new
@@ -484,7 +484,7 @@ describe "Multi-Tier Sandboxed Fiber-Cooperative JIT (AArch64 & x86_64)" do
       )
       WAT
       mod = Awsm::Script::Parser.parse(wat).commands.first.as(Awsm::Script::ModuleCommand).ast_module.not_nil!
-      ft = mod.types[mod.function_types[0]]
+      ft = mod.types.func_type(mod.functions[0].type_idx)
       wf = Awsm::Runtime::Store::WasmFunction.new(ft, mod.functions[0])
       baseline_ir = wf.compiled_bytecode.not_nil!
       opt_ir = Awsm::Runtime::JIT::Optimizer.optimize(baseline_ir)
@@ -514,7 +514,7 @@ describe "Multi-Tier Sandboxed Fiber-Cooperative JIT (AArch64 & x86_64)" do
       )
       WAT
       mod = Awsm::Script::Parser.parse(wat).commands.first.as(Awsm::Script::ModuleCommand).ast_module.not_nil!
-      ft = mod.types[mod.function_types[0]]
+      ft = mod.types.func_type(mod.functions[0].type_idx)
       wf = Awsm::Runtime::Store::WasmFunction.new(ft, mod.functions[0])
       ir = wf.compiled_bytecode.not_nil!
 

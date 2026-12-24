@@ -465,6 +465,7 @@ module Awsm::Runtime
         patch_label(lbl, ops.size, ops, br_tables, try_tables)
         ops << FlatOp.new(FlatOpKind::TryPop)
       when AST::BrInstruction
+        return false unless instr.opcode.br? || instr.opcode.br_if?
         depth = instr.label_idx.to_i32
         return false if depth >= labels.size
         target_lbl = labels[labels.size - 1 - depth]
