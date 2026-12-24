@@ -1,0 +1,524 @@
+require "awsm-asm"
+require "./abi"
+require "./allocation"
+require "./lowering"
+
+module Awsm::JIT
+  # Processor architectures with a code generator.
+  enum Architecture : UInt8
+    AArch64
+    X86_64
+
+    # The architecture this program runs on.
+    def self.host : Architecture
+      {% if flag?(:aarch64) %}
+        AArch64
+      {% elsif flag?(:x86_64) %}
+        X86_64
+      {% else %}
+        {% raise "awsm-jit supports aarch64 and x86_64" %}
+      {% end %}
+    end
+  end
+
+  # Machine code of a function, independent of its address and instance.
+  struct CompiledFunction
+    # A place execution can be interrupted: the address after a call, and the
+    # position of the Wasm instruction that made it.
+    record Site, offset : UInt32, position : UInt32
+
+    # Exceptions thrown at positions from `from` up to but excluding `to`
+    # continue at `offset`.
+    record Handler, from : UInt32, to : UInt32, offset : UInt32
+
+    getter index : UInt32
+    getter code : Bytes
+    # Sorted by offset.
+    getter sites : Array(Site)
+    # Innermost first.
+    getter handlers : Array(Handler)
+
+    def initialize(@index, @code, @sites, @handlers)
+    end
+  end
+
+  # Translates `IR` to machine code.
+  #
+  # This class decides where values live and what surrounds calls; subclasses
+  # only know how to encode operations on machine registers. By convention no
+  # machine register survives a call, except those with a fixed role.
+  abstract class CodeGen
+    # Outcome of a comparison, for the instructions that depend on it.
+    record Test, cond : UInt32, unordered : Int32 = 0
+
+    # Generates code for *function*. With *optimize*, values are kept in
+    # registers; otherwise the code counts its calls and asks to be optimized.
+    def self.generate(architecture : Architecture, mod : ModuleInfo, function : IR::Function, optimize : Bool) : CompiledFunction
+      case architecture
+      in .a_arch64? then AArch64.new(mod, function, optimize).generate
+      in .x86_64?   then X86_64.new(mod, function, optimize).generate
+      end
+    end
+
+    @layout : InstanceLayout
+    @registers : Array(IR::Register)
+    @allocation : Allocation
+    @locations : Array(Int32)
+    @frame_size : Int32
+    @inst : IR::Inst
+    @labels : Array(Asm::Label)
+
+    def initialize(@mod : ModuleInfo, @function : IR::Function, @optimize : Bool)
+      @layout = @mod.layout
+      @registers = @function.registers
+      @allocation = if @optimize
+                      Allocation.allocate(@function, int_registers, float_registers) { |inst| constraint(inst) }
+                    else
+                      Allocation.slots_only(@function)
+                    end
+      @locations = @allocation.assigned
+      @frame_size = @function.frame_size
+      @index = 0
+      @inst = @function.insts[0]
+      # Registers whose slot holds the same value.
+      @clean = Set(Int32).new
+      # Bytes from each address, by register and memory, that are in bounds.
+      @checked = {} of {Int32, Int32} => UInt64
+      @sites = [] of CompiledFunction::Site
+      @deferred = [] of ->
+      @traps = {} of {UInt32, UInt32} => Asm::Label
+      @labels = Array(Asm::Label).new(@function.label_count) { masm.label }
+    end
+
+    # :section: What an architecture provides
+
+    # Machine registers that values can be assigned to.
+    private abstract def int_registers : Array(UInt32)
+    private abstract def float_registers : Array(UInt32)
+    # Registers for operands that live in slots: at least three of each.
+    private abstract def int_scratch(n : Int32) : UInt32
+    private abstract def float_scratch(n : Int32) : UInt32
+
+    private abstract def load_slot(reg_class : IR::RegClass, register : UInt32, slot : Int32) : Nil
+    private abstract def store_slot(reg_class : IR::RegClass, register : UInt32, slot : Int32) : Nil
+    private abstract def store_slot_constant(slot : Int32, value : UInt64) : Nil
+    private abstract def move(reg_class : IR::RegClass, dst : UInt32, src : UInt32) : Nil
+    private abstract def load_constant(dst : UInt32, value : UInt64) : Nil
+    private abstract def load_float_constant(reg_class : IR::RegClass, dst : UInt32, low : UInt64, high : UInt64) : Nil
+
+    private abstract def emit_entry : Nil
+    private abstract def emit_return : Nil
+    # Reestablishes the fixed registers in an exception handler.
+    private abstract def emit_landing : Nil
+    private abstract def emit_jump(label : Asm::Label) : Nil
+    private abstract def emit_jump_if(test : Test, label : Asm::Label) : Nil
+    private abstract def emit_jump_table(index : UInt32, targets : Array(Asm::Label)) : Nil
+    private abstract def emit_trap(code : UInt32, position : UInt32) : Nil
+    private abstract def emit_traps_end : Nil
+
+    # Compares *a* with *b*, or with *imm* if *b* is nil.
+    private abstract def compare(code : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Test
+    private abstract def invert(test : Test) : Test
+    private abstract def set_if(test : Test, dst : UInt32) : Nil
+    private abstract def select_if(reg_class : IR::RegClass, test : Test, dst : UInt32, a : UInt32, b : UInt32) : Nil
+    private abstract def numeric(code : UInt32, dst : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Nil
+    private abstract def vector(inst : IR::Inst, dst : UInt32) : Nil
+    private abstract def shuffle(inst : IR::Inst, dst : UInt32) : Nil
+
+    # Loads or stores a field of the instance or context.
+    private abstract def load_instance(dst : UInt32, offset : Int32) : Nil
+    private abstract def address_instance(dst : UInt32, offset : Int32) : Nil
+    private abstract def load_field(storage : Storage, signed : Bool, reg_class : IR::RegClass, dst : UInt32, base : UInt32, offset : Int32) : Nil
+    private abstract def store_field(storage : Storage, reg_class : IR::RegClass, src : UInt32, base : UInt32, offset : Int32) : Nil
+
+    private abstract def load_memory(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+    private abstract def store_memory(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
+    private abstract def load_lane(inst : IR::Inst, address : UInt32, vector : UInt32, dst : UInt32) : Nil
+    private abstract def store_lane(inst : IR::Inst, address : UInt32, vector : UInt32) : Nil
+    private abstract def memory_size(memory : Int32, dst : UInt32) : Nil
+    private abstract def table_get(inst : IR::Inst, index : UInt32, dst : UInt32) : Nil
+    private abstract def table_set(inst : IR::Inst, index : UInt32, value : UInt32) : Nil
+    private abstract def array_get(inst : IR::Inst, array : UInt32, index : UInt32, dst : UInt32) : Nil
+    private abstract def array_set(inst : IR::Inst, array : UInt32, index : UInt32, value : UInt32) : Nil
+    private abstract def type_test(inst : IR::Inst, value : UInt32, dst : UInt32) : Nil
+    private abstract def load_exception(dst : UInt32) : Nil
+
+    private abstract def call(index : Int32, base : Int32, tail : Bool) : Nil
+    private abstract def call_indirect(inst : IR::Inst, index : UInt32) : Nil
+    private abstract def call_ref(inst : IR::Inst, function : UInt32) : Nil
+    private abstract def call_helper(helper : Helper, base : Int32, imm : UInt64) : Nil
+    # Pays for work, going to *slow* when the quantum is used up.
+    private abstract def charge(cost : UInt64, slow : Asm::Label) : Nil
+    private abstract def call_stub(stub : Stub) : Nil
+
+    private abstract def masm
+
+    # :section: Driver
+
+    def generate : CompiledFunction
+      emit_entry
+      load_initial_locals
+      @function.insts.each_with_index do |inst, i|
+        @index = i
+        @inst = inst
+        translate(inst)
+      end
+      while deferred = @deferred.shift?
+        deferred.call
+      end
+      # Emitting a trap never needs another one.
+      @traps.each do |(code, position), label|
+        masm.bind(label)
+        emit_trap(code, position)
+      end
+      emit_traps_end
+      code = masm.finish
+      handlers = @function.handlers.map do |handler|
+        CompiledFunction::Handler.new(handler.from, handler.to, masm.offset_of(@labels[handler.label]).to_u32)
+      end
+      CompiledFunction.new(@function.index, code, @sites, handlers)
+    end
+
+    private def load_initial_locals : Nil
+      @function.local_count.times do |local|
+        next unless @allocation.initial_locals.includes?(local)
+        reg_class = @registers[local].reg_class
+        location = @locations[local]
+        if local < @function.param_count
+          next if location < 0
+          load_slot(reg_class, location.to_u32, slot_of(local))
+          @clean << local
+        elsif location < 0
+          store_slot_constant(slot_of(local), 0_u64)
+          store_slot_constant(slot_of(local) + 1, 0_u64) if reg_class.vector?
+        elsif reg_class.fp?
+          load_float_constant(reg_class, location.to_u32, 0_u64, 0_u64)
+        else
+          load_constant(location.to_u32, 0_u64)
+        end
+      end
+    end
+
+    # Yields the values in registers that are needed after the current
+    # instruction and existed before it.
+    private def each_live(& : Int32 ->) : Nil
+      @allocation.across[@index]?.try(&.each { |register| yield register })
+    end
+
+    private def save_live : Nil
+      each_live do |register|
+        next unless @clean.add?(register)
+        store_slot(@registers[register].reg_class, @locations[register].to_u32, slot_of(register))
+      end
+    end
+
+    private def restore_live : Nil
+      each_live do |register|
+        load_slot(@registers[register].reg_class, @locations[register].to_u32, slot_of(register))
+      end
+    end
+
+    # Surrounds a call, which no register survives.
+    private def around_call(& : ->) : Nil
+      save_live
+      yield
+      restore_live
+    end
+
+    # Records that the instruction just emitted was a call.
+    private def record_site(position : UInt32 = @inst.position) : Nil
+      @sites << CompiledFunction::Site.new(masm.offset.to_u32, position)
+    end
+
+    # Label of code that raises *code* for the current instruction.
+    private def trap_label(code : TrapCode) : Asm::Label
+      trap_label(code.value)
+    end
+
+    private def trap_label(code : UInt32) : Asm::Label
+      @traps[{code, @inst.position}] ||= masm.label
+    end
+
+    # Emits code later, outside of the main path, and continues after this
+    # point. Yields the label to branch to.
+    private def defer(& : Asm::Label, Asm::Label ->) : Nil
+      slow, resume = masm.label, masm.label
+      yield slow, resume
+      masm.bind(resume)
+    end
+
+    # :section: Locations
+
+    private def slot_of(register : Int32) : Int32
+      @registers[register].slot
+    end
+
+    # Machine register with the value of *register*, loaded into scratch
+    # register *n* if it lives in a slot.
+    private def use(register : Int32, n : Int32) : UInt32
+      location = @locations[register]
+      return location.to_u32 if location >= 0
+      reg_class = @registers[register].reg_class
+      scratch = reg_class.fp? ? float_scratch(n) : int_scratch(n)
+      load_slot(reg_class, scratch, slot_of(register))
+      scratch
+    end
+
+    # Yields the machine register to put the result in, and stores it.
+    private def define(register : Int32, n : Int32 = 0, & : UInt32 ->) : Nil
+      location = @locations[register]
+      reg_class = @registers[register].reg_class
+      if location >= 0
+        yield location.to_u32
+        @clean.delete(register)
+      else
+        scratch = reg_class.fp? ? float_scratch(n) : int_scratch(n)
+        yield scratch
+        store_slot(reg_class, scratch, slot_of(register))
+      end
+      @checked.reject! { |key, _| key[0] == register } unless @checked.empty?
+    end
+
+    # :section: Translation
+
+    private def translate(inst : IR::Inst) : Nil
+      case inst.op
+      in .label?
+        @clean.clear
+        @checked.clear
+        masm.bind(@labels[inst.aux])
+      in .catch?
+        @clean.clear
+        @checked.clear
+        masm.bind(@labels[inst.aux])
+        emit_landing
+        define(inst.dst) { |dst| load_exception(dst) }
+      in .jump?
+        following = @function.insts[@index + 1]?
+        return if following && following.op.label? && following.aux == inst.aux
+        emit_jump(@labels[inst.aux])
+      in .branch_compare?
+        test = compare(inst.code, inst.a, inst.b, inst.imm)
+        emit_jump_if(inst.flag ? invert(test) : test, @labels[inst.aux])
+      in .branch_table?
+        emit_jump_table(use(inst.a, 0), @function.tables[inst.aux].map { |label| @labels[label] })
+      in .return?
+        emit_return
+      in .trap?
+        emit_jump(trap_label(inst.code))
+      in .trap_unless?
+        test = compare(EQZ, use(inst.a, 0), nil, 0_u64)
+        emit_jump_if(test, trap_label(inst.code))
+      in .move?
+        translate_move(inst)
+      in .const?
+        translate_constant(inst)
+      in .const_vector?
+        define(inst.dst) { |dst| load_float_constant(IR::RegClass::Vector, dst, inst.imm, inst.imm2) }
+      in .spill?
+        translate_spill(inst)
+      in .reload?
+        translate_reload(inst)
+      in .numeric?
+        translate_numeric(inst)
+      in .select?
+        reg_class = @registers[inst.dst].reg_class
+        a, b = use(inst.a, 0), use(inst.b, 1)
+        test = compare(inst.code, inst.c, inst.aux, inst.imm, 2)
+        test = invert(test) if inst.flag
+        define(inst.dst, 2) { |dst| select_if(reg_class, test, dst, a, b) }
+      in .vector?
+        define(inst.dst, 2) { |dst| vector(inst, dst) }
+      in .shuffle?
+        define(inst.dst, 2) { |dst| shuffle(inst, dst) }
+      in .load?
+        address = use(inst.a, 0)
+        define(inst.dst, 1) { |dst| load_memory(inst, address, dst) }
+      in .store?
+        store_memory(inst, use(inst.a, 0), use(inst.b, 1))
+      in .load_lane?
+        address, vector = use(inst.a, 0), use(inst.b, 0)
+        define(inst.dst, 1) { |dst| load_lane(inst, address, vector, dst) }
+      in .store_lane?
+        store_lane(inst, use(inst.a, 0), use(inst.b, 0))
+      in .memory_size?
+        define(inst.dst) { |dst| memory_size(inst.aux, dst) }
+      in .global_get?
+        define(inst.dst) { |dst| global(inst) { |cell, storage| load_field(storage, false, @registers[inst.dst].reg_class, dst, cell, 0) } }
+      in .global_set?
+        value = use(inst.a, 1)
+        global(inst) { |cell, storage| store_field(storage, @registers[inst.a].reg_class, value, cell, 0) }
+      in .table_get?
+        index = use(inst.a, 0)
+        define(inst.dst, 1) { |dst| table_get(inst, index, dst) }
+      in .table_set?
+        table_set(inst, use(inst.a, 0), use(inst.b, 1))
+      in .table_size?
+        define(inst.dst) do |dst|
+          load_instance(dst, @layout.tables + inst.aux * 8)
+          load_field(Storage::B64, false, IR::RegClass::Int, dst, dst, offsetof(Abi::Table, @size))
+        end
+      in .call?
+        return call(inst.aux, 0, tail: true) if inst.flag
+        around_call { call(inst.aux, inst.imm.to_i32, tail: false) }
+      in .call_indirect?
+        return call_indirect(inst, use(inst.a, 0)) if inst.flag
+        around_call { call_indirect(inst, use(inst.a, 0)) }
+      in .call_ref?
+        return call_ref(inst, use(inst.a, 0)) if inst.flag
+        around_call { call_ref(inst, use(inst.a, 0)) }
+      in .helper?
+        around_call { call_helper(Helper.new(inst.code.to_i32), inst.aux, inst.imm) }
+      in .function_ref?
+        define(inst.dst) do |dst|
+          if inst.aux < @layout.import_count
+            load_instance(dst, @layout.import(inst.aux))
+          else
+            address_instance(dst, @layout.function(inst.aux))
+          end
+        end
+      in .field_get?
+        object = use(inst.a, 0)
+        check_null(inst, object)
+        define(inst.dst, 1) do |dst|
+          load_field(Storage.new(inst.code), inst.flag, @registers[inst.dst].reg_class, dst, object, inst.imm.to_i32)
+        end
+      in .field_set?
+        object, value = use(inst.a, 0), use(inst.b, 1)
+        check_null(inst, object)
+        store_field(Storage.new(inst.code), @registers[inst.b].reg_class, value, object, inst.imm.to_i32)
+      in .array_get?
+        array, index = use(inst.a, 0), use(inst.b, 1)
+        define(inst.dst, 2) { |dst| array_get(inst, array, index, dst) }
+      in .array_set?
+        array_set(inst, use(inst.a, 0), use(inst.b, 1), use(inst.c, 2))
+      in .array_size?
+        array = use(inst.a, 0)
+        emit_jump_if(compare(EQZ64, array, nil, 0_u64), trap_label(TrapCode::NullArrayReference))
+        define(inst.dst, 1) do |dst|
+          load_field(Storage::B32, false, IR::RegClass::Int, dst, array, offsetof(Abi::ArrayObject, @size))
+        end
+      in .type_test?
+        value = use(inst.a, 0)
+        define(inst.dst, 1) { |dst| type_test(inst, value, dst) }
+      in .tag_ref?
+        define(inst.dst) { |dst| load_instance(dst, @layout.tags + inst.aux * 8) }
+      in .charge?
+        translate_charge(inst)
+      end
+    end
+
+    private EQZ   = AST::Opcode::I32Eqz.value.to_u32
+    private EQZ64 = AST::Opcode::I64Eqz.value.to_u32
+
+    # Compares virtual registers; *b* may be `IR::IMM` or `IR::NONE`.
+    private def compare(code : UInt32, a : Int32, b : Int32, imm : UInt64, n : Int32 = 0) : Test
+      left = use(a, n)
+      compare(code, left, b >= 0 ? use(b, n == 0 ? 1 : 3) : nil, imm)
+    end
+
+    private def check_null(inst : IR::Inst, object : UInt32) : Nil
+      return if inst.aux == 0
+      emit_jump_if(compare(EQZ64, object, nil, 0_u64), trap_label(inst.aux.to_u32))
+    end
+
+    private def global(inst : IR::Inst, & : UInt32, Storage ->) : Nil
+      cell = int_scratch(0)
+      load_instance(cell, @layout.globals + inst.aux * 8)
+      yield cell, @mod.globals[inst.aux].value_type.v128? ? Storage::B128 : Storage::B64
+    end
+
+    private def translate_move(inst : IR::Inst) : Nil
+      reg_class = @registers[inst.dst].reg_class
+      if @locations[inst.dst] >= 0 || @locations[inst.a] < 0
+        # From anywhere to a register, or between slots.
+        return if @locations[inst.dst] < 0 && slot_of(inst.dst) == slot_of(inst.a)
+        define(inst.dst) do |dst|
+          if @locations[inst.a] >= 0
+            source = @locations[inst.a].to_u32
+            move(reg_class, dst, source) unless source == dst
+          else
+            load_slot(reg_class, dst, slot_of(inst.a))
+          end
+        end
+      else
+        store_slot(reg_class, @locations[inst.a].to_u32, slot_of(inst.dst))
+        @checked.reject! { |key, _| key[0] == inst.dst }
+      end
+    end
+
+    private def translate_constant(inst : IR::Inst) : Nil
+      if @locations[inst.dst] < 0
+        store_slot_constant(slot_of(inst.dst), inst.imm)
+        @checked.reject! { |key, _| key[0] == inst.dst }
+      elsif @registers[inst.dst].reg_class.fp?
+        define(inst.dst) { |dst| load_float_constant(IR::RegClass::Float, dst, inst.imm, 0_u64) }
+      else
+        define(inst.dst) { |dst| load_constant(dst, inst.imm) }
+      end
+    end
+
+    private def translate_spill(inst : IR::Inst) : Nil
+      return store_slot_constant(inst.aux, inst.imm) if inst.a == IR::IMM
+      home = slot_of(inst.a) == inst.aux
+      reg_class = @registers[inst.a].reg_class
+      if @locations[inst.a] >= 0
+        return if home && !@clean.add?(inst.a)
+        store_slot(reg_class, @locations[inst.a].to_u32, inst.aux)
+      elsif !home
+        store_slot(reg_class, use(inst.a, 0), inst.aux)
+      end
+    end
+
+    private def translate_reload(inst : IR::Inst) : Nil
+      home = slot_of(inst.dst) == inst.aux
+      return if home && @locations[inst.dst] < 0
+      define(inst.dst) { |dst| load_slot(@registers[inst.dst].reg_class, dst, inst.aux) }
+      @clean << inst.dst if home
+    end
+
+    private def translate_numeric(inst : IR::Inst) : Nil
+      if Numeric.comparison?(inst.code)
+        test = compare(inst.code, inst.a, inst.b, inst.imm)
+        define(inst.dst) { |dst| set_if(test, dst) }
+      else
+        a = use(inst.a, 0)
+        b = inst.b >= 0 ? use(inst.b, 1) : nil
+        define(inst.dst) { |dst| numeric(inst.code, dst, a, b, inst.imm) }
+      end
+    end
+
+    private def translate_charge(inst : IR::Inst) : Nil
+      return if inst.imm == 0
+      live = [] of Int32
+      each_live { |register| live << register }
+      defer do |slow, resume|
+        charge(inst.imm, slow)
+        dirty = live.reject { |register| @clean.includes?(register) }
+        @deferred << -> do
+          masm.bind(slow)
+          dirty.each { |r| store_slot(@registers[r].reg_class, @locations[r].to_u32, slot_of(r)) }
+          call_stub(Stub::Yield)
+          record_site(inst.position)
+          live.each { |r| load_slot(@registers[r].reg_class, @locations[r].to_u32, slot_of(r)) }
+          emit_jump(resume)
+          nil
+        end
+      end
+    end
+
+    # What `Allocation` must respect around an instruction.
+    private def constraint(inst : IR::Inst) : Allocation::Constraint
+      case inst.op
+      when .call?, .call_indirect?, .call_ref?
+        inst.flag ? Allocation::Constraint::None : Allocation::Constraint::Clobbers
+      when .helper?
+        Allocation::Constraint::Clobbers
+      when .vector?, .shuffle?, .select?, .load_lane?, .table_get?, .array_get?, .type_test?
+        Allocation::Constraint::EarlyResult
+      else
+        Allocation::Constraint::None
+      end
+    end
+  end
+end

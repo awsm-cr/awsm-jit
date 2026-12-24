@@ -1,4 +1,5 @@
 require "awsm-ast"
 require "awsm-asm"
-require "./awsm/runtime/bytecode_ir"
-require "./awsm/runtime/jit/engine"
+require "./awsm/jit/module_code"
+require "./awsm/jit/aarch64_vector"
+require "./awsm/jit/x86_64_vector"

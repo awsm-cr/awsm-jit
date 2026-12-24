@@ -1,0 +1,378 @@
+require "./ir"
+
+module Awsm::JIT
+  # A fixed-size set of small integers.
+  struct BitSet
+    @words : Slice(UInt64)
+
+    def initialize(size : Int32)
+      @words = Slice(UInt64).new((size + 63) // 64, 0_u64)
+    end
+
+    def includes?(n : Int32) : Bool
+      @words[n >> 6].bit(n & 63) == 1
+    end
+
+    def add(n : Int32) : Nil
+      @words[n >> 6] |= 1_u64 << (n & 63)
+    end
+
+    def delete(n : Int32) : Nil
+      @words[n >> 6] &= ~(1_u64 << (n & 63))
+    end
+
+    def each(& : Int32 ->) : Nil
+      @words.each_with_index do |word, i|
+        while word != 0
+          yield i * 64 + word.trailing_zeros_count.to_i32
+          word &= word &- 1
+        end
+      end
+    end
+
+    # Adds the members of *other* that are not in *except*, and returns whether
+    # there were any new ones.
+    def merge(other : BitSet, except : BitSet) : Bool
+      changed = false
+      @words.each_with_index do |word, i|
+        merged = word | (other.@words[i] & ~except.@words[i])
+        next if merged == word
+        @words[i] = merged
+        changed = true
+      end
+      changed
+    end
+  end
+
+  # Assigns machine registers to the values of a function by linear scan.
+  #
+  # A value keeps one location for its whole life: a register, or its slot. A
+  # value that lives across a call is written to its slot before and read back
+  # after, so it only gets a register if its uses outweigh that.
+  class Allocation
+    # Where a value is live. Instruction *i* reads at `2 * i` and writes at
+    # `2 * i + 1`.
+    struct Interval
+      property first = Int32::MAX
+      property last = -1
+      property weight = 0_i64
+
+      def include(at : Int32) : Nil
+        @first = at if at < @first
+        @last = at if at > @last
+      end
+    end
+
+    # What the code generator has to say about an instruction.
+    enum Constraint
+      None
+      # The result may be written before all operands are read.
+      EarlyResult
+      # Registers do not survive.
+      Clobbers
+    end
+
+    # Functions with more work than this keep all values in slots.
+    private MAX_BITS = 256_i64 * 1024 * 1024
+
+    # Register of each value, or -1.
+    getter assigned : Array(Int32)
+    # For each instruction that registers do not survive, or may not survive in
+    # the case of `IR::Op::Charge`, the values with a register that are still
+    # needed after it.
+    getter across = {} of Int32 => Array(Int32)
+    # Locals whose initial value matters.
+    getter initial_locals : BitSet
+
+    # Keeps every value in its slot.
+    def self.slots_only(function : IR::Function) : Allocation
+      new(function)
+    end
+
+    def self.allocate(function : IR::Function, int_registers : Array(UInt32), float_registers : Array(UInt32),
+                      & : IR::Inst -> Constraint) : Allocation
+      allocation = new(function)
+      constraints = function.insts.map { |inst| yield inst }
+      allocation.allocate(int_registers, float_registers, constraints)
+      allocation
+    end
+
+    private class Block
+      getter first : Int32
+      property last = 0
+      getter successors = [] of Int32
+
+      def initialize(@first)
+      end
+    end
+
+    @intervals : Array(Interval)
+
+    protected def initialize(@function : IR::Function)
+      @assigned = Array.new(@function.registers.size, -1)
+      @intervals = Array.new(@function.registers.size) { Interval.new }
+      @initial_locals = BitSet.new(@function.local_count)
+      @function.local_count.times { |local| @initial_locals.add(local) }
+      # Position of each value among those live between blocks.
+      @global = [] of Int32
+      @pinned = BitSet.new(@function.registers.size)
+    end
+
+    protected def allocate(int_registers, float_registers, constraints : Array(Constraint)) : Nil
+      blocks = find_blocks
+      return unless live_in = find_live_values(blocks)
+      weights = instruction_weights
+      # Cost of the calls before each instruction.
+      calls = Array(Int64).new(weights.size + 1, 0_i64)
+      weights.each_with_index do |weight, i|
+        calls[i + 1] = calls[i] + (constraints[i].clobbers? ? 2 * weight : 0_i64)
+      end
+      build_intervals(blocks, live_in, weights, constraints)
+      hints = move_hints
+      scan(int_registers, float_registers, calls, hints)
+      find_values_across(blocks, live_in, constraints)
+    end
+
+    # Intervals may include times when a value is not needed and its slot is
+    # used for something else, so they cannot tell what to save.
+    private def find_values_across(blocks, live_in, constraints) : Nil
+      insts = @function.insts
+      live = [] of Int32
+      add = ->(register : Int32) { live << register if @assigned[register] >= 0 && !live.includes?(register) }
+      blocks.each do |block|
+        live.clear
+        block.successors.each { |s| live_in[s].each { |n| add.call(@global[n]) } }
+        block.last.downto(block.first) do |i|
+          inst = insts[i]
+          live.delete(inst.dst) if inst.dst >= 0
+          @across[i] = live.dup if constraints[i].clobbers? || inst.op.charge?
+          Allocation.each_use(inst) { |register| add.call(register) }
+        end
+      end
+    end
+
+    # Yields the registers an instruction reads.
+    def self.each_use(inst : IR::Inst, & : Int32 ->) : Nil
+      yield inst.a if inst.a >= 0
+      yield inst.b if inst.b >= 0
+      yield inst.c if inst.c >= 0
+      # The right operand of the comparison that decides a `Select`.
+      yield inst.aux if inst.op.select? && inst.aux >= 0
+    end
+
+    private def ends_block?(inst : IR::Inst) : Bool
+      case inst.op
+      when .jump?, .branch_compare?, .branch_table?, .return?, .trap?
+        true
+      else
+        false
+      end
+    end
+
+    private def find_blocks : Array(Block)
+      insts = @function.insts
+      blocks = [] of Block
+      label_blocks = Array.new(@function.label_count, -1)
+      fresh = true
+      insts.each_with_index do |inst, i|
+        starts = inst.op.label? || inst.op.catch?
+        if fresh || starts
+          blocks.last.last = i - 1 unless blocks.empty?
+          blocks << Block.new(i)
+          fresh = false
+        end
+        label_blocks[inst.aux] = blocks.size - 1 if starts
+        fresh = ends_block?(inst)
+      end
+      blocks.last.last = insts.size - 1
+
+      handlers = handlers_by_position
+      blocks.each_with_index do |block, b|
+        inst = insts[block.last]
+        case inst.op
+        when .jump?         then block.successors << label_blocks[inst.aux]
+        when .branch_table? then @function.tables[inst.aux].uniq.each { |label| block.successors << label_blocks[label] }
+        when .return?, .trap?
+        when .branch_compare?
+          block.successors << label_blocks[inst.aux] << b + 1
+        else
+          block.successors << b + 1 if b + 1 < blocks.size
+        end
+        next unless handlers
+        previous = -1
+        (block.first..block.last).each do |i|
+          label = handlers[insts[i].position]
+          next if label == previous || label < 0
+          previous = label
+          block.successors << label_blocks[label]
+        end
+      end
+      blocks
+    end
+
+    # Label of the innermost handler for each instruction position.
+    private def handlers_by_position : Array(Int32)?
+      return if @function.handlers.empty?
+      size = @function.insts.max_of(&.position) + 1
+      labels = Array.new(size, -1)
+      @function.handlers.reverse_each do |handler|
+        handler.from.upto(Math.min(handler.to, size) - 1) { |i| labels[i] = handler.label }
+      end
+      labels
+    end
+
+    # Finds the values live at the start of each block, or nil if there are too
+    # many to track.
+    private def find_live_values(blocks : Array(Block)) : Array(BitSet)?
+      insts = @function.insts
+      seen_in = Array.new(@function.registers.size, -1)
+      number = Array.new(@function.registers.size, -1)
+      blocks.each_with_index do |block, b|
+        (block.first..block.last).each do |i|
+          Allocation.each_use(insts[i]) do |register|
+            next if seen_in[register] == b || number[register] >= 0
+            number[register] = @global.size
+            @global << register
+          end
+          seen_in[insts[i].dst] = b if insts[i].dst >= 0
+        end
+      end
+      width = @global.size
+      return if width.to_i64 * blocks.size > MAX_BITS
+
+      defined = Array.new(blocks.size) { BitSet.new(width) }
+      live_in = Array.new(blocks.size) { BitSet.new(width) }
+      blocks.each_with_index do |block, b|
+        (block.first..block.last).each do |i|
+          Allocation.each_use(insts[i]) do |register|
+            n = number[register]
+            live_in[b].add(n) if n >= 0 && !defined[b].includes?(n)
+          end
+          dst = insts[i].dst
+          defined[b].add(number[dst]) if dst >= 0 && number[dst] >= 0
+        end
+      end
+      propagate(blocks, live_in, defined)
+
+      @function.local_count.times { |i| @initial_locals.delete(i) unless number[i] >= 0 && live_in[0].includes?(number[i]) }
+      blocks.each_with_index do |block, b|
+        next unless insts[block.first].op.catch?
+        live_in[b].each { |n| @pinned.add(@global[n]) }
+      end
+      live_in
+    end
+
+    private def propagate(blocks, live_in, defined) : Nil
+      predecessors = Array.new(blocks.size) { [] of Int32 }
+      blocks.each_with_index { |block, b| block.successors.each { |s| predecessors[s] << b } }
+      pending = (0...blocks.size).to_a
+      queued = Array.new(blocks.size, true)
+      while b = pending.pop?
+        queued[b] = false
+        predecessors[b].each do |p|
+          next unless live_in[p].merge(live_in[b], except: defined[p])
+          next if queued[p]
+          queued[p] = true
+          pending << p
+        end
+      end
+    end
+
+    # Weight of each instruction: eight times more for every enclosing loop.
+    private def instruction_weights : Array(Int64)
+      insts = @function.insts
+      labels = Array.new(@function.label_count, Int32::MAX)
+      change = Array.new(insts.size + 1, 0)
+      ends = {} of Int32 => Int32
+      insts.each_with_index do |inst, i|
+        case inst.op
+        when .label? then labels[inst.aux] = i
+        when .jump?, .branch_compare?
+          ends[inst.aux] = i if labels[inst.aux] < i
+        when .branch_table?
+          @function.tables[inst.aux].each { |label| ends[label] = i if labels[label] < i }
+        end
+      end
+      ends.each do |label, last|
+        change[labels[label]] += 1
+        change[last + 1] -= 1
+      end
+      depth = 0
+      Array.new(insts.size) do |i|
+        depth += change[i]
+        1_i64 << (3 * Math.min(depth, 10))
+      end
+    end
+
+    private def build_intervals(blocks, live_in, weights, constraints) : Nil
+      insts = @function.insts
+      @function.local_count.times { |i| lengthen(i, -1) if @initial_locals.includes?(i) }
+      blocks.each_with_index do |block, b|
+        live_in[b].each { |n| lengthen(@global[n], 2 * block.first) }
+        block.successors.each do |s|
+          live_in[s].each { |n| lengthen(@global[n], 2 * block.last + 1) }
+        end
+        (block.first..block.last).each do |i|
+          inst = insts[i]
+          read = constraints[i].early_result? ? 2 * i + 1 : 2 * i
+          Allocation.each_use(inst) { |register| lengthen(register, read, weights[i]) }
+          lengthen(inst.dst, 2 * i + 1, weights[i]) if inst.dst >= 0
+        end
+      end
+    end
+
+    private def lengthen(register : Int32, at : Int32, weight : Int64 = 0_i64) : Nil
+      interval = @intervals.unsafe_fetch(register)
+      interval.include(at)
+      interval.weight += weight
+      @intervals.unsafe_put(register, interval)
+    end
+
+    # Pairs of values that would like the same register, to elide moves.
+    private def move_hints : Array(Int32)
+      hints = Array.new(@function.registers.size, -1)
+      @function.insts.each do |inst|
+        next unless inst.op.move?
+        hints[inst.dst] = inst.a if hints[inst.dst] < 0
+        hints[inst.a] = inst.dst if hints[inst.a] < 0
+      end
+      hints
+    end
+
+    private def scan(int_registers, float_registers, calls, hints) : Nil
+      free = {int_registers.reverse, float_registers.reverse}
+      active = {[] of Int32, [] of Int32}
+      candidates = (0...@function.registers.size).select do |register|
+        interval = @intervals[register]
+        next false if interval.last < 0 || @pinned.includes?(register)
+        from = Math.max(interval.first, 0) // 2
+        interval.weight > calls[interval.last // 2] - calls[Math.min(from + 1, interval.last // 2)]
+      end
+      candidates.sort_by! { |register| @intervals[register].first }
+      candidates.each do |register|
+        interval = @intervals[register]
+        pool = @function.registers[register].reg_class.fp? ? 1 : 0
+        active[pool].reject! do |other|
+          next false if @intervals[other].last >= interval.first
+          free[pool] << @assigned[other].to_u32
+          true
+        end
+        if !free[pool].empty?
+          assign(register, free[pool], hints[register])
+        else
+          weakest = active[pool].min_by { |other| @intervals[other].weight }
+          next if @intervals[weakest].weight >= interval.weight
+          @assigned[register] = @assigned[weakest]
+          @assigned[weakest] = -1
+          active[pool].delete(weakest)
+        end
+        active[pool] << register
+      end
+    end
+
+    private def assign(register, free, hint) : Nil
+      wanted = hint >= 0 ? free.index(@assigned[hint].to_u32!) : nil
+      @assigned[register] = (wanted ? free.delete_at(wanted) : free.pop).to_i32
+    end
+  end
+end

@@ -1,0 +1,174 @@
+module Awsm::JIT
+  # The register machine that lowering targets and `CodeGen` translates.
+  module IR
+    # Register class of a value.
+    enum RegClass : UInt8
+      Int
+      Float
+      Vector
+
+      def self.of(type : Types::ValueType) : RegClass
+        if type.v128?
+          Vector
+        elsif type.f32? || type.f64?
+          Float
+        else
+          Int
+        end
+      end
+
+      # Whether values live in floating point registers.
+      def fp? : Bool
+        !int?
+      end
+    end
+
+    # A virtual register. Its value lives in its home slot of the value frame
+    # unless a machine register is assigned to it.
+    record Register, reg_class : RegClass, slot : Int32
+
+    # Operand number meaning that there is no operand.
+    NONE = -1
+    # Operand number meaning that the operand is `Inst#imm`.
+    IMM = -2
+
+    enum Op : UInt8
+      # Places label `aux`.
+      Label
+      # Goes to label `aux`.
+      Jump
+      # Goes to `aux` if comparison `code` of `a` and `b` holds, or does not
+      # hold with `flag`.
+      BranchCompare
+      # Goes to the label at position `a` of table `aux`, or its last.
+      BranchTable
+      # Leaves the function; results are in the first slots of the frame.
+      Return
+      # Traps with `TrapCode` `code`.
+      Trap
+      # Traps with `code` if `a` is zero.
+      TrapUnless
+
+      # dst = a
+      Move
+      # dst = imm
+      Const
+      # dst = imm and imm2
+      ConstVector
+      # Frame slot `aux` = a
+      Spill
+      # dst = frame slot `aux`
+      Reload
+
+      # dst = a `code` b, for a numeric instruction.
+      Numeric
+      # dst = comparison `code` of `c` and `aux` holds ? a : b. `flag` inverts.
+      Select
+      # A vector instruction; `aux` is its lane.
+      Vector
+      # A vector shuffle by the lanes in imm and imm2.
+      Shuffle
+
+      # Memory `aux` at address a + imm; `flag` for 64-bit addresses.
+      Load
+      Store
+      LoadLane
+      StoreLane
+      MemorySize
+
+      GlobalGet
+      GlobalSet
+      # Table `aux` at index a; `flag` for 64-bit indices.
+      TableGet
+      TableSet
+      TableSize
+
+      # Function `aux`, with arguments and results from slot `imm`. `flag`
+      # replaces the current frame.
+      Call
+      # The function at index a of table `aux`, of type `code`.
+      CallIndirect
+      # The function a of type `code`.
+      CallRef
+      # Runtime function `code` with slots from `aux` and argument imm.
+      Helper
+
+      # dst = reference to function `aux`
+      FunctionRef
+      # dst = field at byte offset imm of a, stored as `code`; `flag` sign
+      # extends. `aux` is a `TrapCode` for null, or zero if a is not null.
+      FieldGet
+      FieldSet
+      # Element b of array a, stored as `code`.
+      ArrayGet
+      ArraySet
+      ArraySize
+      # dst = whether a has the type described by `code`, `aux` and imm.
+      TypeTest
+
+      # Starts exception handler label `aux`; dst = the exception.
+      Catch
+      # dst = tag `aux`
+      TagRef
+
+      # Pays for imm units of work.
+      Charge
+    end
+
+    # One instruction. Which fields matter depends on the `Op`.
+    record Inst,
+      op : Op,
+      dst : Int32 = NONE,
+      a : Int32 = NONE,
+      b : Int32 = NONE,
+      c : Int32 = NONE,
+      code : UInt32 = 0_u32,
+      aux : Int32 = 0,
+      imm : UInt64 = 0_u64,
+      imm2 : UInt64 = 0_u64,
+      flag : Bool = false,
+      # Position of the Wasm instruction, counting all of the function's
+      # instructions in the order of the binary format.
+      position : UInt32 = 0_u32
+
+    # Target of a `TypeTest`.
+    enum TestKind : UInt32
+      # Every non-null value.
+      All
+      # No non-null value.
+      None
+      I31
+      Eq
+      Struct
+      Array
+      # Type index `aux`, at depth `imm`, which may have subtypes.
+      Concrete
+      # Type index `aux`, which has no subtypes.
+      Final
+    end
+
+    # Instructions from position `from` up to but excluding `to` whose
+    # exceptions go to `label`.
+    record Handler, from : UInt32, to : UInt32, label : Int32
+
+    # A lowered function.
+    class Function
+      getter index : UInt32
+      getter insts = [] of Inst
+      getter registers = [] of Register
+      getter tables = [] of Array(Int32)
+      # Innermost handlers come first.
+      getter handlers = [] of Handler
+      property label_count = 0
+      # Registers of parameters and locals, which come first.
+      property local_count = 0
+      property param_count = 0
+      # Frame size in slots.
+      property frame_size = 0
+      property? has_loop = false
+
+      def initialize(@index : UInt32)
+      end
+    end
+  end
+end

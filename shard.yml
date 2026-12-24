@@ -13,9 +13,9 @@ dependencies:
     github: awsm-cr/awsm-asm
 
 development_dependencies:
-  awsm-wast:
-    github: awsm-cr/awsm-wast
-  awsm-runtime:
-    github: awsm-cr/awsm-runtime
+  awsm-validator:
+    github: awsm-cr/awsm-validator
+  awsm-wat:
+    github: awsm-cr/awsm-wat
 
 license: MIT

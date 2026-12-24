@@ -1,0 +1,924 @@
+require "./code_gen"
+
+module Awsm::JIT
+  # Encodes operations for AArch64.
+  #
+  # x16 and x17 are free for use inside a single operation, as are v26 and v27.
+  # x18 belongs to the operating system.
+  class CodeGen::AArch64 < CodeGen
+    alias Cond = Asm::AArch64::Cond
+
+    # Registers with a fixed role in all generated code.
+    CONTEXT     = 19_u32
+    INSTANCE    = 20_u32
+    FRAME       = 21_u32
+    MEMORY      = 22_u32
+    MEMORY_SIZE = 23_u32
+    QUANTUM     = 28_u32
+
+    private T0     = 16_u32
+    private T1     = 17_u32
+    private V0     = 26_u32
+    private V1     = 27_u32
+    private ZR     = Asm::AArch64::ZR
+    private FP     = Asm::AArch64::FP
+    private LR     = Asm::AArch64::LR
+    private SP     = Asm::AArch64::SP
+    private INTS   = (0_u32..11_u32).to_a + (24_u32..27_u32).to_a
+    private FLOATS = (0_u32..25_u32).to_a
+
+    @masm = Asm::AArch64.new
+
+    private getter masm
+
+    private def int_registers : Array(UInt32)
+      INTS
+    end
+
+    private def float_registers : Array(UInt32)
+      FLOATS
+    end
+
+    private def int_scratch(n : Int32) : UInt32
+      12_u32 + n
+    end
+
+    private def float_scratch(n : Int32) : UInt32
+      28_u32 + n
+    end
+
+    # :section: Moves
+
+    # Loads or stores at any distance from *base*.
+    private def access(size : Int32, opc : UInt32, register : UInt32, base : UInt32, offset : Int64, fp : Bool = false) : Nil
+      return if masm.ldst(size, opc, register, base, offset, fp)
+      masm.mov_imm(T0, offset.to_u64!)
+      masm.ldst_reg(size, opc, register, base, T0, fp)
+    end
+
+    private def access_vector(load : Bool, register : UInt32, base : UInt32, offset : Int64) : Nil
+      return if masm.ldst_q(load, register, base, offset)
+      masm.mov_imm(T0, offset.to_u64!)
+      masm.ldst_q_reg(load, register, base, T0)
+    end
+
+    private def load_slot(reg_class : IR::RegClass, register : UInt32, slot : Int32) : Nil
+      if reg_class.vector?
+        access_vector(true, register, FRAME, slot.to_i64 * 8)
+      else
+        access(3, 1_u32, register, FRAME, slot.to_i64 * 8, reg_class.float?)
+      end
+    end
+
+    private def store_slot(reg_class : IR::RegClass, register : UInt32, slot : Int32) : Nil
+      if reg_class.vector?
+        access_vector(false, register, FRAME, slot.to_i64 * 8)
+      else
+        access(3, 0_u32, register, FRAME, slot.to_i64 * 8, reg_class.float?)
+      end
+    end
+
+    private def store_slot_constant(slot : Int32, value : UInt64) : Nil
+      if value == 0
+        access(3, 0_u32, ZR, FRAME, slot.to_i64 * 8)
+      else
+        masm.mov_imm(T1, value)
+        access(3, 0_u32, T1, FRAME, slot.to_i64 * 8)
+      end
+    end
+
+    private def move(reg_class : IR::RegClass, dst : UInt32, src : UInt32) : Nil
+      case reg_class
+      in .int?    then masm.mov(true, dst, src)
+      in .float?  then masm.fmov(true, dst, src)
+      in .vector? then masm.vmov(dst, src)
+      end
+    end
+
+    private def load_constant(dst : UInt32, value : UInt64) : Nil
+      masm.mov_imm(dst, value)
+    end
+
+    private def load_float_constant(reg_class : IR::RegClass, dst : UInt32, low : UInt64, high : UInt64) : Nil
+      return masm.vzero(dst) if low == 0 && high == 0
+      masm.mov_imm(T0, low)
+      return masm.fmov_from_int(true, dst, T0) unless reg_class.vector?
+      return masm.dup(3, dst, T0) if low == high
+      masm.fmov_from_int(true, dst, T0)
+      return if high == 0
+      masm.mov_imm(T0, high)
+      masm.ins(3, dst, 1, T0)
+    end
+
+    private def load_instance(dst : UInt32, offset : Int32) : Nil
+      access(3, 1_u32, dst, INSTANCE, offset.to_i64)
+    end
+
+    private def address_instance(dst : UInt32, offset : Int32) : Nil
+      add_constant(dst, INSTANCE, offset.to_u64)
+    end
+
+    # dst = src + value. Uses T0 for large values.
+    private def add_constant(dst : UInt32, src : UInt32, value : UInt64) : Nil
+      if Asm::AArch64.arith_imm?(value)
+        masm.add_imm(true, dst, src, value)
+      else
+        masm.mov_imm(T0, value)
+        masm.add(true, dst, src, T0)
+      end
+    end
+
+    private def load_exception(dst : UInt32) : Nil
+      masm.ldr(dst, CONTEXT, offsetof(Abi::Context, @exception).to_i64)
+    end
+
+    private def load_field(storage : Storage, signed : Bool, reg_class : IR::RegClass, dst : UInt32, base : UInt32, offset : Int32) : Nil
+      return access_vector(true, dst, base, offset.to_i64) if storage.b128?
+      access(storage.shift, signed ? 3_u32 : 1_u32, dst, base, offset.to_i64, reg_class.fp?)
+    end
+
+    private def store_field(storage : Storage, reg_class : IR::RegClass, src : UInt32, base : UInt32, offset : Int32) : Nil
+      return access_vector(false, src, base, offset.to_i64) if storage.b128?
+      access(storage.shift, 0_u32, src, base, offset.to_i64, reg_class.fp?)
+    end
+
+    # :section: Control flow
+
+    private def emit_entry : Nil
+      masm.stp_pre(FP, LR, SP, -16)
+      masm.mov_sp(FP, SP)
+      unless @function.handlers.empty?
+        # An exception handler finds its frame and instance here.
+        masm.stp_pre(FRAME, INSTANCE, SP, -16)
+      end
+      add_constant(T0, FRAME, @frame_size.to_u64 * 8)
+      masm.ldr(T1, CONTEXT, offsetof(Abi::Context, @stack_limit).to_i64)
+      masm.cmp(true, T0, T1)
+      defer do |slow, resume|
+        emit_jump_if(Test.new(Cond::HI.value), slow)
+        defer_stub(slow, resume, Stub::GrowStack)
+      end
+      return if @optimize
+      countdown = @layout.function(@function.index) + offsetof(Abi::Function, @countdown)
+      access(2, 1_u32, T1, INSTANCE, countdown.to_i64)
+      masm.subs_imm(false, T1, T1, 1_u64)
+      access(2, 0_u32, T1, INSTANCE, countdown.to_i64)
+      defer do |slow, resume|
+        emit_jump_if(Test.new(Cond::EQ.value), slow)
+        index = @function.index
+        @deferred << -> do
+          masm.bind(slow)
+          masm.mov_imm(T1, index.to_u64)
+          call_stub(Stub::Optimize)
+          masm.b(resume)
+          nil
+        end
+      end
+    end
+
+    private def defer_stub(slow, resume, stub : Stub) : Nil
+      @deferred << -> do
+        masm.bind(slow)
+        masm.mov(true, T1, T0)
+        call_stub(stub)
+        record_site(0_u32)
+        masm.b(resume)
+        nil
+      end
+    end
+
+    private def emit_leave : Nil
+      masm.mov_sp(SP, FP) unless @function.handlers.empty?
+      masm.ldp_post(FP, LR, SP, 16)
+    end
+
+    private def emit_return : Nil
+      emit_leave
+      masm.ret
+    end
+
+    private def emit_landing : Nil
+      # The stack pointer was reset to the frame record.
+      masm.sub_imm(true, SP, FP, 16_u64)
+      masm.ldp(FRAME, INSTANCE, SP)
+      masm.ldr(T0, INSTANCE, offsetof(Abi::Instance, @memory0).to_i64)
+      masm.ldp(MEMORY, MEMORY_SIZE, T0)
+    end
+
+    private def emit_jump(label : Asm::Label) : Nil
+      masm.b(label)
+    end
+
+    private def emit_jump_if(test : Test, label : Asm::Label) : Nil
+      if @function.insts.size < 20_000
+        masm.b_cond(Cond.new(test.cond), label)
+      else
+        # Conditional branches only reach 1 MiB.
+        over = masm.label
+        masm.b_cond(Cond.new(test.cond).invert, over)
+        masm.b(label)
+        masm.bind(over)
+      end
+    end
+
+    private def emit_jump_table(index : UInt32, targets : Array(Asm::Label)) : Nil
+      return masm.b(targets[0]) if targets.size == 1
+      table = masm.label
+      masm.mov_imm(T1, (targets.size - 1).to_u64)
+      masm.cmp(false, index, T1)
+      masm.csel(true, T1, index, T1, Cond::LO)
+      masm.adr(T0, table)
+      # Sign extending 32-bit load.
+      masm.ldst_reg(2, 2_u32, T1, T0, T1, scaled: true)
+      masm.add(true, T0, T0, T1)
+      masm.br(T0)
+      masm.bind(table)
+      targets.each { |target| masm.table_entry(target, table) }
+    end
+
+    @raise : Asm::Label?
+
+    private def emit_trap(code : UInt32, position : UInt32) : Nil
+      masm.mov_imm(T0, code.to_u64)
+      masm.mov_imm(T1, position.to_u64)
+      masm.b(@raise ||= masm.label)
+    end
+
+    private def emit_traps_end : Nil
+      return unless label = @raise
+      masm.bind(label)
+      masm.adr(15, label)
+      load_table(14_u32, Stub::Raise.table_index)
+      masm.br(14)
+    end
+
+    private def load_table(dst : UInt32, index : Int32) : Nil
+      masm.ldr(dst, CONTEXT, offsetof(Abi::Context, @table).to_i64)
+      masm.ldr(dst, dst, index.to_i64 * 8)
+    end
+
+    # Stubs find their return address in the link register and preserve T1.
+    private def call_stub(stub : Stub) : Nil
+      load_table(T0, stub.table_index)
+      masm.blr(T0)
+    end
+
+    private def charge(cost : UInt64, slow : Asm::Label) : Nil
+      if Asm::AArch64.arith_imm?(cost)
+        masm.subs_imm(true, QUANTUM, QUANTUM, cost)
+      else
+        masm.mov_imm(T0, cost)
+        masm.subs(true, QUANTUM, QUANTUM, T0)
+      end
+      emit_jump_if(Test.new(Cond::MI.value), slow)
+    end
+
+    # :section: Calls
+
+    private def enter_frame(base : Int32) : Nil
+      add_constant(FRAME, FRAME, base.to_u64 * 8) if base > 0
+    end
+
+    private def leave_frame(base : Int32) : Nil
+      return if base == 0
+      bytes = base.to_u64 * 8
+      return masm.sub_imm(true, FRAME, FRAME, bytes) if Asm::AArch64.arith_imm?(bytes)
+      masm.mov_imm(T0, bytes)
+      masm.sub(true, FRAME, FRAME, T0)
+    end
+
+    private def call(index : Int32, base : Int32, tail : Bool) : Nil
+      own = index >= @layout.import_count
+      if own
+        access(3, 1_u32, T1, INSTANCE, (@layout.function(index) + offsetof(Abi::Function, @code)).to_i64)
+      else
+        load_instance(T0, @layout.import(index))
+      end
+      if tail
+        emit_leave
+        load_table(T1, Stub::TailCallOther.table_index) unless own
+        masm.br(T1)
+      else
+        enter_frame_keeping(base, own ? nil : T0)
+        load_table(T1, Stub::CallOther.table_index) unless own
+        masm.blr(T1)
+        record_site
+        leave_frame(base)
+      end
+    end
+
+    # Like `enter_frame`, without changing *keep*.
+    private def enter_frame_keeping(base : Int32, keep : UInt32?) : Nil
+      bytes = base.to_u64 * 8
+      if keep && !Asm::AArch64.arith_imm?(bytes)
+        masm.mov_imm(T1, bytes)
+        masm.add(true, FRAME, FRAME, T1)
+      else
+        enter_frame(base)
+      end
+    end
+
+    # Calls the function in T0, which may belong to another instance.
+    private def call_function(base : Int32, tail : Bool) : Nil
+      if tail
+        emit_leave
+        load_table(T1, Stub::TailCallOther.table_index)
+        masm.br(T1)
+        return
+      end
+      enter_frame_keeping(base, T0)
+      masm.ldr(T1, T0, offsetof(Abi::Function, @instance).to_i64)
+      masm.cmp(true, T1, INSTANCE)
+      position = @inst.position
+      defer do |slow, resume|
+        emit_jump_if(Test.new(Cond::NE.value), slow)
+        masm.ldr(T1, T0, offsetof(Abi::Function, @code).to_i64)
+        masm.blr(T1)
+        record_site
+        @deferred << -> do
+          masm.bind(slow)
+          load_table(T1, Stub::CallOther.table_index)
+          masm.blr(T1)
+          record_site(position)
+          masm.b(resume)
+          nil
+        end
+      end
+      leave_frame(base)
+    end
+
+    private def call_ref(inst : IR::Inst, function : UInt32) : Nil
+      masm.cmp_imm(true, function, 0_u64)
+      emit_jump_if(Test.new(Cond::EQ.value), trap_label(TrapCode::NullFunctionReference))
+      masm.mov(true, T0, function)
+      call_function(inst.imm.to_i32, inst.flag)
+    end
+
+    private def call_indirect(inst : IR::Inst, index : UInt32) : Nil
+      function = 15_u32
+      load_instance(T1, @layout.tables + inst.aux * 8)
+      masm.ldp(T0, T1, T1)
+      masm.cmp(true, index, T1)
+      emit_jump_if(Test.new(Cond::HS.value), trap_label(TrapCode::UndefinedElement))
+      masm.ldst_reg(3, 1_u32, function, T0, index, scaled: true)
+      masm.cmp_imm(true, function, 0_u64)
+      emit_jump_if(Test.new(Cond::EQ.value), trap_label(TrapCode::UninitializedElement))
+      type = @mod.types.section[inst.code]
+      masm.ldr(T0, function)
+      done = masm.label
+      compare_type(T0, inst.code.to_i32, @mod.types[inst.code].depth, type.final?, done)
+      masm.bind(done)
+      emit_jump_if(Test.new(Cond::NE.value), trap_label(TrapCode::IndirectCallTypeMismatch))
+      masm.mov(true, T0, function)
+      call_function(inst.imm.to_i32, inst.flag)
+    end
+
+    # Sets the flags to equal if the runtime type in T0 is a subtype of type
+    # *index*. May go to *done* early.
+    private def compare_type(type : UInt32, index : Int32, depth : Int32, final : Bool, done : Asm::Label) : Nil
+      expected = 14_u32
+      load_type(expected, index)
+      masm.cmp(true, type, expected)
+      return if final
+      masm.b_cond(Cond::EQ, done)
+      masm.ldst(2, 1_u32, T1, type, offsetof(Abi::TypeInfo, @depth).to_i64)
+      masm.cmp_imm(false, T1, depth.to_u64)
+      # Not equal, because a lower depth differs.
+      masm.b_cond(Cond::LO, done)
+      masm.ldr(T1, type, sizeof(Abi::TypeInfo).to_i64 + depth * 8)
+      masm.cmp(true, T1, expected)
+    end
+
+    private def load_type(dst : UInt32, index : Int32) : Nil
+      offset = (@layout.types + index * 8).to_i64
+      return if masm.ldst(3, 1_u32, dst, INSTANCE, offset)
+      masm.mov_imm(dst, offset.to_u64)
+      masm.ldst_reg(3, 1_u32, dst, INSTANCE, dst)
+    end
+
+    private def call_helper(helper : Helper, base : Int32, imm : UInt64) : Nil
+      masm.mov(true, 0, CONTEXT)
+      masm.mov(true, 1, INSTANCE)
+      add_constant(2_u32, FRAME, base.to_u64 * 8)
+      masm.mov_imm(3, imm)
+      load_table(T1, helper.value)
+      masm.blr(T1)
+      masm.cmp_imm(false, 0, 0_u64)
+      emit_jump_if(Test.new(Cond::NE.value), trap_label(TrapCode::Pending))
+      return unless helper.resizes_memory?
+      masm.ldr(T0, INSTANCE, offsetof(Abi::Instance, @memory0).to_i64)
+      masm.ldp(MEMORY, MEMORY_SIZE, T0)
+    end
+
+    # :section: Comparisons
+
+    private def compare(code : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Test
+      opcode = AST::Opcode.new(code.to_u16)
+      if opcode.value >= AST::Opcode::F32Eq.value
+        masm.fcmp(opcode.value >= AST::Opcode::F64Eq.value, a, b.not_nil!)
+        return Test.new(FLOAT_CONDITIONS[(code - AST::Opcode::F32Eq.value) % 6].value)
+      end
+      wide = opcode.value >= AST::Opcode::I64Eqz.value
+      return compare_zero(wide, a) if opcode.i32_eqz? || opcode.i64_eqz?
+      if b
+        masm.cmp(wide, a, b)
+      else
+        compare_constant(wide, a, imm)
+      end
+      first = wide ? AST::Opcode::I64Eq : AST::Opcode::I32Eq
+      Test.new(INT_CONDITIONS[code - first.value].value)
+    end
+
+    private INT_CONDITIONS   = [Cond::EQ, Cond::NE, Cond::LT, Cond::LO, Cond::GT, Cond::HI, Cond::LE, Cond::LS, Cond::GE, Cond::HS]
+    private FLOAT_CONDITIONS = [Cond::EQ, Cond::NE, Cond::MI, Cond::GT, Cond::LS, Cond::GE]
+
+    private def compare_zero(wide : Bool, a : UInt32) : Test
+      masm.cmp_imm(wide, a, 0_u64)
+      Test.new(Cond::EQ.value)
+    end
+
+    private def compare_constant(wide : Bool, a : UInt32, imm : UInt64) : Nil
+      negated = wide ? 0_u64 &- imm : (0_u32 &- imm.to_u32!).to_u64
+      if Asm::AArch64.arith_imm?(imm)
+        masm.cmp_imm(wide, a, imm)
+      elsif Asm::AArch64.arith_imm?(negated)
+        masm.adds_imm(wide, ZR, a, negated)
+      else
+        masm.mov_imm(T0, imm)
+        masm.cmp(wide, a, T0)
+      end
+    end
+
+    private def invert(test : Test) : Test
+      Test.new(Cond.new(test.cond).invert.value)
+    end
+
+    private def set_if(test : Test, dst : UInt32) : Nil
+      masm.cset(dst, Cond.new(test.cond))
+    end
+
+    private def select_if(reg_class : IR::RegClass, test : Test, dst : UInt32, a : UInt32, b : UInt32) : Nil
+      cond = Cond.new(test.cond)
+      case reg_class
+      in .int?   then masm.csel(true, dst, a, b, cond)
+      in .float? then masm.fcsel(true, dst, a, b, cond)
+      in .vector?
+        done = masm.label
+        masm.vmov(dst, a)
+        masm.b_cond(cond, done)
+        masm.vmov(dst, b)
+        masm.bind(done)
+      end
+    end
+
+    # :section: Numbers
+
+    private def numeric(code : UInt32, dst : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Nil
+      return truncate_saturating(code - Numeric::SATURATING, dst, a) if code >= Numeric::SATURATING
+      opcode = AST::Opcode.new(code.to_u16)
+      case code
+      when 0x67..0x69 then count_bits(false, code - 0x67, dst, a)
+      when 0x79..0x7B then count_bits(true, code - 0x79, dst, a)
+      when 0x6A..0x78 then int_binary(false, code - 0x6A, dst, a, b, imm)
+      when 0x7C..0x8A then int_binary(true, code - 0x7C, dst, a, b, imm)
+      when 0x8B..0x98 then float(false, code - 0x8B, dst, a, b)
+      when 0x99..0xA6 then float(true, code - 0x99, dst, a, b)
+      else                 convert(opcode, dst, a)
+      end
+    end
+
+    private def count_bits(wide : Bool, op : UInt32, dst : UInt32, a : UInt32) : Nil
+      case op
+      when 0
+        masm.clz(wide, dst, a)
+      when 1
+        masm.rbit(wide, dst, a)
+        masm.clz(wide, dst, dst)
+      else
+        masm.fmov_from_int(wide, V0, a)
+        masm.simd_misc(0, 0, 0x05, V0, V0)   # cnt
+        masm.simd_across(0, 0, 0x1B, V0, V0) # addv
+        masm.fmov_to_int(false, dst, V0)
+      end
+    end
+
+    # *op* counts from `add` in the order of the opcodes.
+    private def int_binary(wide : Bool, op : UInt32, dst : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Nil
+      return if b.nil? && int_constant(wide, op, dst, a, imm)
+      unless b
+        masm.mov_imm(T0, imm)
+        b = T0
+      end
+      case op
+      when  0 then masm.add(wide, dst, a, b)
+      when  1 then masm.sub(wide, dst, a, b)
+      when  2 then masm.mul(wide, dst, a, b)
+      when  3 then divide_signed(wide, dst, a, b)
+      when  4 then check_divisor(wide, b) && masm.udiv(wide, dst, a, b)
+      when  5 then check_divisor(wide, b) && remainder(wide, dst, a, b) { masm.sdiv(wide, T1, a, b) }
+      when  6 then check_divisor(wide, b) && remainder(wide, dst, a, b) { masm.udiv(wide, T1, a, b) }
+      when  7 then masm.and(wide, dst, a, b)
+      when  8 then masm.orr(wide, dst, a, b)
+      when  9 then masm.eor(wide, dst, a, b)
+      when 10 then masm.lslv(wide, dst, a, b)
+      when 11 then masm.asrv(wide, dst, a, b)
+      when 12 then masm.lsrv(wide, dst, a, b)
+      when 13
+        masm.sub(wide, T1, ZR, b)
+        masm.rorv(wide, dst, a, T1)
+      else masm.rorv(wide, dst, a, b)
+      end
+    end
+
+    # Emits an operation with a constant operand if there is a short form.
+    private def int_constant(wide : Bool, op : UInt32, dst : UInt32, a : UInt32, imm : UInt64) : Bool
+      width = wide ? 64 : 32
+      negated = wide ? 0_u64 &- imm : (0_u32 &- imm.to_u32!).to_u64
+      shift = (imm & (width - 1)).to_i32
+      case op
+      when 0, 1
+        plus, minus = op == 0 ? {imm, negated} : {negated, imm}
+        if Asm::AArch64.arith_imm?(plus)
+          masm.add_imm(wide, dst, a, plus)
+        elsif Asm::AArch64.arith_imm?(minus)
+          masm.sub_imm(wide, dst, a, minus)
+        else
+          return false
+        end
+      when 2
+        return false unless imm.popcount == 1
+        masm.lsl_imm(wide, dst, a, imm.trailing_zeros_count.to_i32)
+      when 7 then return masm.and_imm(wide, dst, a, imm)
+      when 8 then return masm.orr_imm(wide, dst, a, imm)
+      when 9 then return masm.eor_imm(wide, dst, a, imm)
+      when 4, 6
+        return false unless imm.popcount == 1
+        bits = imm.trailing_zeros_count.to_i32
+        if op == 4
+          masm.lsr_imm(wide, dst, a, bits)
+        elsif bits == 0
+          masm.mov_imm(dst, 0_u64)
+        else
+          masm.and_imm(wide, dst, a, imm - 1)
+        end
+      when 10 then masm.lsl_imm(wide, dst, a, shift)
+      when 11 then masm.asr_imm(wide, dst, a, shift)
+      when 12 then masm.lsr_imm(wide, dst, a, shift)
+      when 13 then masm.ror_imm(wide, dst, a, (width - shift) % width)
+      when 14 then masm.ror_imm(wide, dst, a, shift)
+      else         return false
+      end
+      true
+    end
+
+    private def check_divisor(wide : Bool, b : UInt32) : Bool
+      masm.cmp_imm(wide, b, 0_u64)
+      emit_jump_if(Test.new(Cond::EQ.value), trap_label(TrapCode::IntegerDivideByZero))
+      true
+    end
+
+    private def divide_signed(wide : Bool, dst : UInt32, a : UInt32, b : UInt32) : Nil
+      check_divisor(wide, b)
+      safe = masm.label
+      masm.adds_imm(wide, ZR, b, 1_u64)
+      masm.b_cond(Cond::NE, safe)
+      # Only the lowest number overflows when one is subtracted.
+      masm.subs_imm(wide, ZR, a, 1_u64)
+      emit_jump_if(Test.new(Cond::VS.value), trap_label(TrapCode::IntegerOverflow))
+      masm.bind(safe)
+      masm.sdiv(wide, dst, a, b)
+    end
+
+    private def remainder(wide : Bool, dst : UInt32, a : UInt32, b : UInt32, &) : Nil
+      yield
+      masm.msub(wide, dst, T1, b, a)
+    end
+
+    # *op* counts from `abs` in the order of the opcodes.
+    private def float(double : Bool, op : UInt32, dst : UInt32, a : UInt32, b : UInt32?) : Nil
+      case op
+      when 0 then masm.fabs(double, dst, a)
+      when 1 then masm.fneg(double, dst, a)
+      when 2 then masm.frintp(double, dst, a)
+      when 3 then masm.frintm(double, dst, a)
+      when 4 then masm.frintz(double, dst, a)
+      when 5 then masm.frintn(double, dst, a)
+      when 6 then masm.fsqrt(double, dst, a)
+      else
+        b = b.not_nil!
+        case op
+        when  7 then masm.fadd(double, dst, a, b)
+        when  8 then masm.fsub(double, dst, a, b)
+        when  9 then masm.fmul(double, dst, a, b)
+        when 10 then masm.fdiv(double, dst, a, b)
+        when 11 then masm.fmin(double, dst, a, b)
+        when 12 then masm.fmax(double, dst, a, b)
+        else
+          masm.mov_imm(T0, double ? 1_u64 << 63 : 1_u64 << 31)
+          masm.fmov_from_int(true, V0, T0)
+          masm.vbsl(V0, b, a)
+          masm.fmov(true, dst, V0)
+        end
+      end
+    end
+
+    private def convert(opcode : AST::Opcode, dst : UInt32, a : UInt32) : Nil
+      case opcode
+      when .i32_wrap_i64?, .i64_extend_i32_u? then masm.mov(false, dst, a)
+      when .i64_extend_i32_s?                 then masm.sxt(true, dst, a, 32)
+      when .i32_extend8_s?                    then masm.sxt(false, dst, a, 8)
+      when .i32_extend16_s?                   then masm.sxt(false, dst, a, 16)
+      when .i64_extend8_s?                    then masm.sxt(true, dst, a, 8)
+      when .i64_extend16_s?                   then masm.sxt(true, dst, a, 16)
+      when .i64_extend32_s?                   then masm.sxt(true, dst, a, 32)
+      when .f32_convert_i32_s?                then masm.scvtf(false, false, dst, a)
+      when .f32_convert_i32_u?                then masm.ucvtf(false, false, dst, a)
+      when .f32_convert_i64_s?                then masm.scvtf(true, false, dst, a)
+      when .f32_convert_i64_u?                then masm.ucvtf(true, false, dst, a)
+      when .f64_convert_i32_s?                then masm.scvtf(false, true, dst, a)
+      when .f64_convert_i32_u?                then masm.ucvtf(false, true, dst, a)
+      when .f64_convert_i64_s?                then masm.scvtf(true, true, dst, a)
+      when .f64_convert_i64_u?                then masm.ucvtf(true, true, dst, a)
+      when .f32_demote_f64?                   then masm.fcvt(false, dst, a)
+      when .f64_promote_f32?                  then masm.fcvt(true, dst, a)
+      when .i32_reinterpret_f32?              then masm.fmov_to_int(false, dst, a)
+      when .i64_reinterpret_f64?              then masm.fmov_to_int(true, dst, a)
+      when .f32_reinterpret_i32?              then masm.fmov_from_int(false, dst, a)
+      when .f64_reinterpret_i64?              then masm.fmov_from_int(true, dst, a)
+      when .i32_trunc_f32_s?                  then truncate(0_u32, dst, a)
+      when .i32_trunc_f32_u?                  then truncate(1_u32, dst, a)
+      when .i32_trunc_f64_s?                  then truncate(2_u32, dst, a)
+      when .i32_trunc_f64_u?                  then truncate(3_u32, dst, a)
+      when .i64_trunc_f32_s?                  then truncate(4_u32, dst, a)
+      when .i64_trunc_f32_u?                  then truncate(5_u32, dst, a)
+      when .i64_trunc_f64_s?                  then truncate(6_u32, dst, a)
+      when .i64_trunc_f64_u?                  then truncate(7_u32, dst, a)
+      else                                         raise "BUG: unexpected numeric instruction #{opcode}"
+      end
+    end
+
+    # *op* is the value of an `AST::FcOpcode`: bit 0 unsigned, bit 1 from f64,
+    # bit 2 to i64.
+    private def truncate_saturating(op : UInt32, dst : UInt32, a : UInt32) : Nil
+      wide, double = op.bit(2) == 1, op.bit(1) == 1
+      if op.bit(0) == 1
+        masm.fcvtzu(wide, double, dst, a)
+      else
+        masm.fcvtzs(wide, double, dst, a)
+      end
+    end
+
+    private def truncate(op : UInt32, dst : UInt32, a : UInt32) : Nil
+      double = op.bit(1) == 1
+      masm.fcmp(double, a, a)
+      emit_jump_if(Test.new(Cond::VS.value), trap_label(TrapCode::InvalidConversionToInteger))
+      low, inclusive, high = TruncationLimits.for(op)
+      overflow = trap_label(TrapCode::IntegerOverflow)
+      load_limit(double, low)
+      masm.fcmp(double, a, V0)
+      emit_jump_if(Test.new((inclusive ? Cond::LT : Cond::LE).value), overflow)
+      load_limit(double, high)
+      masm.fcmp(double, a, V0)
+      emit_jump_if(Test.new(Cond::GE.value), overflow)
+      truncate_saturating(op, dst, a)
+    end
+
+    private def load_limit(double : Bool, value : Float64) : Nil
+      masm.mov_imm(T0, double ? value.unsafe_as(UInt64) : value.to_f32.unsafe_as(UInt32).to_u64)
+      masm.fmov_from_int(double, V0, T0)
+    end
+
+    # :section: Memories, tables and objects
+
+    # Where a checked access goes: `base + index` or `base + offset`.
+    private record Address, base : UInt32, index : UInt32?, offset : Int64
+
+    # Checks that *size* bytes at *address* plus the offset are in bounds.
+    private def memory_address(inst : IR::Inst, address : UInt32, size : Int32) : Address
+      base, limit = MEMORY, MEMORY_SIZE
+      if inst.aux != 0
+        load_instance(T1, @layout.memories + inst.aux * 8)
+        base = limit = T1
+      end
+      ending = inst.imm &+ size
+      key = {inst.a, inst.aux}
+      if inst.imm <= UInt32::MAX && (@checked[key]? || 0_u64) >= ending
+        masm.ldr(T1, T1) if inst.aux != 0
+        return Address.new(base, address, 0_i64) if inst.imm == 0
+        masm.add(true, T0, base, address)
+        return Address.new(T0, nil, inst.imm.to_i64) if inst.imm < 256 || (inst.imm < 4096 * size && inst.imm % size == 0)
+        masm.mov_imm(T1, inst.imm)
+        return Address.new(T0, T1, 0_i64)
+      end
+
+      out_of_bounds = trap_label(TrapCode::MemoryOutOfBounds)
+      if inst.imm > UInt64::MAX - size
+        masm.b(out_of_bounds)
+        return Address.new(MEMORY, address, 0_i64)
+      end
+      if Asm::AArch64.arith_imm?(ending)
+        inst.flag ? masm.adds_imm(true, T0, address, ending) : masm.add_imm(true, T0, address, ending)
+      else
+        masm.mov_imm(T0, ending)
+        inst.flag ? masm.adds(true, T0, address, T0) : masm.add(true, T0, address, T0)
+      end
+      emit_jump_if(Test.new(Cond::HS.value), out_of_bounds) if inst.flag
+      if inst.aux != 0
+        # The base is loaded over the pointer once the size is compared.
+        masm.ldr(15, T1, offsetof(Abi::Memory, @size).to_i64)
+        masm.cmp(true, T0, 15)
+        masm.ldr(T1, T1)
+      else
+        masm.cmp(true, T0, limit)
+      end
+      emit_jump_if(Test.new(Cond::HI.value), out_of_bounds)
+      @checked[key] = ending if inst.imm <= UInt32::MAX
+      return Address.new(base, address, 0_i64) if inst.imm == 0
+      masm.add(true, T0, T0, base)
+      Address.new(T0, nil, -size.to_i64)
+    end
+
+    private def at(address : Address, size : Int32, opc : UInt32, register : UInt32, fp : Bool = false) : Nil
+      if index = address.index
+        masm.ldst_reg(size, opc, register, address.base, index, fp)
+      else
+        masm.ldst(size, opc, register, address.base, address.offset, fp) || raise "BUG: unencodable offset"
+      end
+    end
+
+    private def vector_at(address : Address, load : Bool, register : UInt32) : Nil
+      if index = address.index
+        masm.ldst_q_reg(load, register, address.base, index)
+      else
+        masm.ldst_q(load, register, address.base, address.offset) || raise "BUG: unencodable offset"
+      end
+    end
+
+    # Size and `opc` field of the loads and stores, from `i32.load` on.
+    private ACCESSES = [
+      {2, 1, false}, {3, 1, false}, {2, 1, true}, {3, 1, true},
+      {0, 3, false}, {0, 1, false}, {1, 3, false}, {1, 1, false},
+      {0, 2, false}, {0, 1, false}, {1, 2, false}, {1, 1, false}, {2, 2, false}, {2, 1, false},
+      {2, 0, false}, {3, 0, false}, {2, 0, true}, {3, 0, true},
+      {0, 0, false}, {1, 0, false}, {0, 0, false}, {1, 0, false}, {2, 0, false},
+    ]
+
+    private def load_memory(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+      return load_vector(inst, address, dst) if inst.code >= Vector::ACCESS
+      size, opc, fp = ACCESSES[inst.code - AST::Opcode::I32Load.value]
+      at(memory_address(inst, address, 1 << size), size, opc.to_u32, dst, fp)
+    end
+
+    private def store_memory(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
+      return vector_at(memory_address(inst, address, 16), false, value) if inst.code >= Vector::ACCESS
+      size, opc, fp = ACCESSES[inst.code - AST::Opcode::I32Load.value]
+      at(memory_address(inst, address, 1 << size), size, opc.to_u32, value, fp)
+    end
+
+    private def load_vector(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+      opcode = AST::SimdOpcode.new(inst.code - Vector::ACCESS)
+      case opcode
+      when .v128_load?
+        vector_at(memory_address(inst, address, 16), true, dst)
+      when .v128_load32_zero?
+        at(memory_address(inst, address, 4), 2, 1_u32, dst, fp: true)
+      when .v128_load64_zero?
+        at(memory_address(inst, address, 8), 3, 1_u32, dst, fp: true)
+      when .v128_load8_splat?, .v128_load16_splat?, .v128_load32_splat?, .v128_load64_splat?
+        size = (opcode.value - AST::SimdOpcode::V128Load8Splat.value).to_i32
+        at(memory_address(inst, address, 1 << size), size, 1_u32, dst, fp: true)
+        masm.dup_lane(size, dst, dst, 0)
+      else
+        # Widening loads, in pairs of signed and unsigned.
+        kind = opcode.value - AST::SimdOpcode::V128Load8x8S.value
+        at(memory_address(inst, address, 8), 3, 1_u32, dst, fp: true)
+        masm.simd_shift_imm((kind & 1).to_i32, 8 << (kind >> 1), 0x14, dst, dst, q: false)
+      end
+    end
+
+    private def load_lane(inst : IR::Inst, address : UInt32, vector : UInt32, dst : UInt32) : Nil
+      size = (inst.code - AST::SimdOpcode::V128Load8Lane.value).to_i32
+      at(memory_address(inst, address, 1 << size), size, 1_u32, T0)
+      masm.vmov(dst, vector)
+      masm.ins(size, dst, inst.imm2.to_i32, T0)
+    end
+
+    private def store_lane(inst : IR::Inst, address : UInt32, vector : UInt32) : Nil
+      size = (inst.code - AST::SimdOpcode::V128Store8Lane.value).to_i32
+      masm.dup_lane(size, V0, vector, inst.imm2.to_i32)
+      at(memory_address(inst, address, 1 << size), size, 0_u32, V0, fp: true)
+    end
+
+    private def memory_size(memory : Int32, dst : UInt32) : Nil
+      size = MEMORY_SIZE
+      if memory != 0
+        load_instance(T0, @layout.memories + memory * 8)
+        masm.ldr(T0, T0, offsetof(Abi::Memory, @size).to_i64)
+        size = T0
+      end
+      masm.lsr_imm(true, dst, size, 16)
+    end
+
+    # Leaves the base of the table in T0 after checking the index.
+    private def table_base(inst : IR::Inst, index : UInt32) : Nil
+      load_instance(T1, @layout.tables + inst.aux * 8)
+      masm.ldp(T0, T1, T1)
+      masm.cmp(true, index, T1)
+      emit_jump_if(Test.new(Cond::HS.value), trap_label(TrapCode::TableOutOfBounds))
+    end
+
+    private def table_get(inst : IR::Inst, index : UInt32, dst : UInt32) : Nil
+      table_base(inst, index)
+      masm.ldst_reg(3, 1_u32, dst, T0, index, scaled: true)
+    end
+
+    private def table_set(inst : IR::Inst, index : UInt32, value : UInt32) : Nil
+      table_base(inst, index)
+      masm.ldst_reg(3, 0_u32, value, T0, index, scaled: true)
+    end
+
+    # Leaves the address of an element in T0, short of the array header.
+    private def element_address(array : UInt32, index : UInt32, storage : Storage) : Nil
+      masm.cmp_imm(true, array, 0_u64)
+      emit_jump_if(Test.new(Cond::EQ.value), trap_label(TrapCode::NullArrayReference))
+      masm.ldst(2, 1_u32, T1, array, offsetof(Abi::ArrayObject, @size).to_i64)
+      masm.cmp(false, index, T1)
+      emit_jump_if(Test.new(Cond::HS.value), trap_label(TrapCode::ArrayOutOfBounds))
+      masm.add_lsl(true, T0, array, index, storage.shift)
+    end
+
+    private def array_get(inst : IR::Inst, array : UInt32, index : UInt32, dst : UInt32) : Nil
+      storage = Storage.new(inst.code)
+      element_address(array, index, storage)
+      load_field(storage, inst.flag, @registers[inst.dst].reg_class, dst, T0, sizeof(Abi::ArrayObject))
+    end
+
+    private def array_set(inst : IR::Inst, array : UInt32, index : UInt32, value : UInt32) : Nil
+      storage = Storage.new(inst.code)
+      element_address(array, index, storage)
+      store_field(storage, @registers[inst.c].reg_class, value, T0, sizeof(Abi::ArrayObject))
+    end
+
+    private def type_test(inst : IR::Inst, value : UInt32, dst : UInt32) : Nil
+      done = masm.label
+      kind = IR::TestKind.new(inst.code)
+      masm.mov_imm(dst, inst.flag || kind.all? ? 1_u64 : 0_u64)
+      return if kind.all? && inst.flag
+      masm.cbz(true, value, done) if inst.flag
+      case kind
+      in .all?
+        masm.cmp_imm(true, value, 0_u64)
+        masm.cset(dst, Cond::NE)
+      in .none?
+        masm.mov_imm(dst, 0_u64)
+      in .i31?
+        masm.ands_imm(true, ZR, value, 1_u64)
+        masm.cset(dst, Cond::NE)
+      in .eq?
+        # Neither null nor a host value.
+        masm.ands_imm(true, T0, value, 3_u64)
+        masm.cmp_imm(true, T0, 2_u64)
+        masm.cset(dst, Cond::NE)
+        unless inst.flag
+          masm.cmp_imm(true, value, 0_u64)
+          masm.csel(true, dst, ZR, dst, Cond::EQ)
+        end
+      in .struct?, .array?
+        object_type(value, dst, done, inst.flag)
+        masm.ldst(2, 1_u32, T0, T0, offsetof(Abi::TypeInfo, @kind).to_i64)
+        masm.cmp_imm(false, T0, (kind.struct? ? ObjectKind::Struct : ObjectKind::Array).value.to_u64)
+        masm.cset(dst, Cond::EQ)
+      in .concrete?, .final?
+        object_type(value, dst, done, inst.flag)
+        compared = masm.label
+        compare_type(T0, inst.aux, inst.imm.to_i32, kind.final?, compared)
+        masm.bind(compared)
+        masm.cset(dst, Cond::EQ)
+      end
+      masm.bind(done)
+    end
+
+    # Loads the runtime type of an object into T0. Leaves with a result of zero
+    # if the value is not an object.
+    private def object_type(value : UInt32, dst : UInt32, done : Asm::Label, not_null : Bool) : Nil
+      masm.mov_imm(dst, 0_u64) if not_null
+      masm.cbz(true, value, done) unless not_null
+      masm.ands_imm(true, ZR, value, 3_u64)
+      masm.b_cond(Cond::NE, done)
+      masm.ldr(T0, value)
+    end
+  end
+
+  # Range of floating point numbers that convert to an integer.
+  module TruncationLimits
+    # Lower limit, whether it is included, and the excluded upper limit for a
+    # conversion numbered like `AST::FcOpcode`.
+    def self.for(op : UInt32) : {Float64, Bool, Float64}
+      bits = op.bit(2) == 1 ? 64 : 32
+      return {-1.0, false, 2.0 ** bits} if op.bit(0) == 1
+      # Only f64 has numbers between the lowest i32 and the integer below it.
+      return {-2.0 ** 31 - 1, false, 2.0 ** 31} if bits == 32 && op.bit(1) == 1
+      {-(2.0 ** (bits - 1)), true, 2.0 ** (bits - 1)}
+    end
+  end
+end
