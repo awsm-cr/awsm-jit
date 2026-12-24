@@ -55,7 +55,7 @@ module Awsm::Runtime::JIT
       i = 0
       while i < POOL_SIZE
         slot = @@scratch_pool.unsafe_fetch(i)
-        if slot.in_use.compare_and_set(false, true)
+        if slot.in_use.compare_and_set(false, true)[1]
           return {slot, true}
         end
         i += 1
