@@ -50,9 +50,10 @@ class SpeculationCheck
     # Far from any overflow.
     LIMIT = 1_i64 << 40
 
-    # Whether all of it belongs to the memory, accessible or not.
-    def reserved? : Bool
-      memory && low >= 0 && high < Awsm::JIT::RESERVED_MEMORY
+    # Whether *size* bytes from wherever this is belong to the memory, accessible
+    # or not.
+    def reserved?(size : Int32) : Bool
+      memory && low >= 0 && high + size <= Awsm::JIT::RESERVED_MEMORY
     end
   end
 
@@ -198,7 +199,7 @@ class SpeculationCheck
   # Whether an access can only reach what its memory has reserved.
   private def reserved?(inst : MachineInstruction) : Bool
     return false if inst.scale != 1 || inst.base < 0
-    place_of_sum([inst.base, inst.index].reject(-1), inst.narrow?, inst.offset).try(&.reserved?) || false
+    place_of_sum([inst.base, inst.index].reject(-1), inst.narrow?, inst.offset).try(&.reserved?(inst.size)) || false
   end
 
   private def origin(register : Int32) : Origin

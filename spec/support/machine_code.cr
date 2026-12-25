@@ -49,10 +49,12 @@ struct MachineInstruction
   getter? narrow : Bool
   # What the index is multiplied with.
   getter scale : Int32
+  # How many bytes an access takes, or 1 if the decoder does not tell.
+  getter size : Int32
 
   def initialize(@kind, @dst = -1, @sources = [] of Int32, *, @second_dst = -1, @base = -1, @index = -1, @offset = 0_i64,
                  @stored = -1, @condition = -1, @sets_flags = false, @through_memory = false, @addend = nil,
-                 @keeps = 0_u64, @narrow = false, @scale = 1)
+                 @keeps = 0_u64, @narrow = false, @scale = 1, @size = 1)
   end
 end
 
@@ -153,27 +155,26 @@ struct AArch64Decoder
       load, scale = word.bit(22) == 1, float ? 2 + field(word, 30, 2) : 2 + word.bit(31).to_i32
       general = load && !float
       MachineInstruction.new(:access, general ? rt : -1, second_dst: general ? field(word, 10) : -1, base: rn,
-        offset: signed(field(word, 15, 7), 7) << scale)
+        offset: signed(field(word, 15, 7), 7) << scale, size: 2 << scale)
     when kind == 3 then MachineInstruction.new(:other) # relative to the program counter
     when kind == 7
       size = field(word, 30, 2)
+      size = 4 if float && word.bit(23) == 1
       load = field(word, 22, 2) != 0
       if word.bit(24) == 1
-        scale = float && word.bit(23) == 1 ? 4 : size
-        MachineInstruction.new(:access, load && !float ? rt : -1, base: rn, offset: field(word, 10, 12).to_i64 << scale,
-          stored: !load && !float && size == 3 ? rt : -1)
+        MachineInstruction.new(:access, load && !float ? rt : -1, base: rn, offset: field(word, 10, 12).to_i64 << size,
+          stored: !load && !float && size == 3 ? rt : -1, size: 1 << size)
       elsif word.bit(21) == 0
         MachineInstruction.new(:access, load && !float ? rt : -1, base: rn, offset: signed(field(word, 12, 9), 9),
-          stored: !load && !float && size == 3 ? rt : -1)
+          stored: !load && !float && size == 3 ? rt : -1, size: 1 << size)
       elsif field(word, 10, 2) == 2
-        shift = float && word.bit(23) == 1 ? 4 : size
         MachineInstruction.new(:access, load && !float ? rt : -1, base: rn, index: rm, narrow: field(word, 13, 3) == 2,
-          scale: 1 << (word.bit(12) == 1 ? shift : 0))
+          scale: 1 << (word.bit(12) == 1 ? size : 0), size: 1 << size)
       else # atomic
-        MachineInstruction.new(:access, rt, base: rn)
+        MachineInstruction.new(:access, rt, base: rn, size: 1 << size)
       end
     when kind == 1 && !float # exclusive, acquire and release, compare and swap
-      MachineInstruction.new(:access, word.bit(22) == 1 ? rt : rm, second_dst: rm, base: rn)
+      MachineInstruction.new(:access, word.bit(22) == 1 ? rt : rm, second_dst: rm, base: rn, size: 1 << field(word, 30, 2))
     else MachineInstruction.new(:access, base: rn) # lanes
     end
   end

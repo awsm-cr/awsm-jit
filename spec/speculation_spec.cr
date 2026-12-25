@@ -18,9 +18,9 @@ private ACCESSES = {
     (module (memory 1) (memory 600) (func (param i32 i32) (result i32 i64)
       (i32.load offset=0x1fffffc (local.get 0)) (i64.load 1 offset=0x1fffff8 (local.get 1))))
     WAT
-  "loads with the lowest offset that needs a guard" => {2, 0, <<-WAT},
+  "loads that may end just outside of the reserved space" => {2, 0, <<-WAT},
     (module (memory 1) (memory 600) (func (param i32 i32) (result i32 i64)
-      (i32.load offset=0x1fffffd (local.get 0)) (i64.load 1 offset=0x1fffff9 (local.get 1))))
+      (i32.load offset=0x1fffffe (local.get 0)) (i64.load 1 offset=0x1fffffa (local.get 1))))
     WAT
   "loads with an address of the high half of a number" => {0, 1, <<-WAT},
     (module (memory 1) (func (param i64) (result i32)
@@ -89,13 +89,13 @@ private ACCESSES = {
       (array.set $c (local.get 2) (local.get 6) (local.get 7))
       (array.set $a (local.get 0) (local.get 6) (local.get 3))))
     WAT
-  "shared tables" => {5, <<-WAT},
+  "shared tables" => {5, 0, <<-WAT},
     (module (table shared 10 20 (ref null (shared eq))) (func (param i32 i32 i32 i32 i32 (ref null (shared eq))) (result (ref null (shared eq)) (ref null (shared any)))
       (table.set (local.get 0) (local.get 5)) (table.atomic.set seqcst 0 (local.get 1) (local.get 5))
       (drop (table.atomic.rmw.xchg acqrel 0 (local.get 2) (local.get 5)))
       (table.get (local.get 3)) (table.atomic.get acqrel 0 (local.get 4))))
     WAT
-  "atomic accesses to arrays" => {5, <<-WAT},
+  "atomic accesses to arrays" => {5, 0, <<-WAT},
     (module (type $a (shared (array (mut i8)))) (type $b (shared (array (mut i64)))) (type $c (array (mut i32)))
       (func (param (ref null $a) (ref null $b) (ref $c) i32 i32 i32 i32 i32 i64) (result i32 i64 i32)
       (array.atomic.get_s seqcst $a (local.get 0) (local.get 3))
@@ -178,7 +178,7 @@ private def load_from_memory(architecture, narrow : Bool, offset : Int64) : Byte
     memory = Awsm::JIT::CodeGen::AArch64::MEMORY
     narrow ? masm.add_narrow(16, memory, 0) : masm.add(true, 16, memory, 0)
     masm.mov_imm(17, offset.to_u64)
-    masm.ldst_reg(1, 1, 0, 16, 17)
+    masm.ldst_reg(0, 1, 0, 16, 17)
   else
     masm = Awsm::Asm::X86_64.new
     masm.mov(!narrow, 10, 0)
