@@ -70,6 +70,12 @@ module Awsm::JIT
       raise CompilationError.new("Function is too large to compile: #{error.message}")
     end
 
+    # Work that every function takes, however small it is.
+    private WORK = 40
+
+    # Size of a collection that is worth keeping.
+    private MAX_REUSED = 64
+
     @layout : InstanceLayout
     @registers : Array(IR::Register)
     @allocation : Allocation
@@ -80,6 +86,8 @@ module Awsm::JIT
 
     def initialize(@mod : ModuleInfo, @function : IR::Function, @optimize : Bool)
       @layout = @mod.layout
+      @work = Work.current?
+      @work.try(&.spend(WORK))
       @registers = @function.registers
       @allocation = if @optimize
                       Allocation.allocate(@function, int_registers, float_registers) { |inst| constraint(inst) }
@@ -177,6 +185,7 @@ module Awsm::JIT
       emit_entry
       load_initial_locals
       @function.insts.each_with_index do |inst, i|
+        @work.try(&.spend(2))
         @index = i
         @inst = inst
         translate(inst)
@@ -340,17 +349,23 @@ module Awsm::JIT
       @checked.delete(register)
     end
 
+    # Forgets what was known about registers, because this can be reached in other
+    # ways too.
+    private def forget : Nil
+      # Clearing takes time in proportion to the largest size there ever was.
+      @clean.size > MAX_REUSED ? (@clean = Set(Int32).new) : @clean.clear
+      @checked.size > MAX_REUSED ? (@checked = {} of Int32 => Checked) : @checked.clear
+    end
+
     # :section: Translation
 
     private def translate(inst : IR::Inst) : Nil
       case inst.op
       in .label?
-        @clean.clear
-        @checked.clear
+        forget
         masm.bind(@labels[inst.aux])
       in .catch?
-        @clean.clear
-        @checked.clear
+        forget
         masm.bind(@labels[inst.aux])
         emit_landing
         define(inst.dst) { |dst| load_exception(dst) }

@@ -31,6 +31,48 @@ module Awsm::JIT
       end
     end
 
+    # Memory for some of the code. It begins with the address of this object.
+    private class Region
+      getter code : ModuleCode
+
+      def initialize(@code)
+        @lock = Sync::RWLock.new
+        # Sorted by address.
+        @placed = [] of Placed
+        @memory = Asm::ExecutableRegion.new
+        header = object_id
+        @memory.write_header(pointerof(header).as(UInt8*).to_slice(8))
+      end
+
+      # Returns nil if there is not enough room left.
+      def write(bytes : Bytes) : UInt8*?
+        @memory.write(bytes)
+      end
+
+      # :ditto:
+      def place(function : CompiledFunction) : UInt8*?
+        address = write(function.code) || return
+        placed = Placed.new(address.address, function)
+        @lock.write do
+          # Memory is used from start to end, so this is close to the end.
+          at = @placed.size
+          while at > 0 && @placed[at - 1].start > placed.start
+            at -= 1
+          end
+          @placed.insert(at, placed)
+        end
+        address
+      end
+
+      # The last function that begins before *address*.
+      def before?(address : UInt64) : Placed?
+        @lock.read do
+          following = @placed.bsearch_index { |other| other.start >= address } || @placed.size
+          following == 0 ? nil : @placed[following - 1]
+        end
+      end
+    end
+
     # Calls after which a function without loops is optimized.
     OPTIMIZE_AFTER = 1000
 
@@ -44,8 +86,7 @@ module Awsm::JIT
 
     def initialize(@info : ModuleInfo, @metered : Bool = false, @tier : Tier = Tier::Automatic)
       @lock = Sync::RWLock.new
-      @regions = [] of Asm::ExecutableRegion
-      @placed = [] of Placed
+      @regions = [] of Region
       count = @info.functions.size
       @optimized = Array.new(count) { Atomic(UInt64).new(0_u64) }
       @baseline = Array.new(count) { Atomic(UInt64).new(0_u64) }
@@ -58,25 +99,27 @@ module Awsm::JIT
       first = @info.import_count
       return if first == @info.functions.size
       code = Stubs.lazy_entries(Architecture.host, first...@info.functions.size)
-      @lazy = write(code.bytes).address
+      @lazy = allocate(&.write(code.bytes)).address
       @lazy_offsets = code.offsets
     end
 
     # Best code available for a function without compiling anything.
     def entry(index : Int32) : Void*
+      compiled?(index) || Pointer(Void).new(@lazy + @lazy_offsets[index - @info.import_count])
+    end
+
+    # The same, or nil if the function was not compiled yet.
+    def compiled?(index : Int32) : Void*?
       {@optimized, @baseline}.each do |table|
         address = table[index].get(:acquire)
         return Pointer(Void).new(address) unless address == 0
       end
-      Pointer(Void).new(@lazy + @lazy_offsets[index - @info.import_count])
     end
 
     # Compiles a function that is about to run for the first time. Functions
     # with loops are optimized right away, because they may never return.
     def compile(index : Int32) : Void*
-      ready = @optimized[index].get(:acquire)
-      ready = @baseline[index].get(:acquire) if ready == 0
-      return Pointer(Void).new(ready) unless ready == 0
+      compiled?(index).try { |ready| return ready }
       function = Lowering.lower(@info, index.to_u32, metered?)
       place(function, index, optimize: @tier.optimized? || (@tier.automatic? && function.has_loop?))
     end
@@ -117,29 +160,22 @@ module Awsm::JIT
 
     # Copies *function* to executable memory.
     def place(function : CompiledFunction) : Void*
-      address = write(function.code)
-      placed = Placed.new(address.address, function)
-      @lock.write do
-        at = @placed.bsearch_index { |other| other.start > placed.start } || @placed.size
-        @placed.insert(at, placed)
-      end
-      address.as(Void*)
+      allocate(&.place(function)).as(Void*)
     end
 
-    private def write(code : Bytes) : UInt8*
-      if address = @lock.read { @regions.last? }.try(&.write(code))
+    # Yields the current region, and a new one if the block returns nil.
+    private def allocate(& : Region -> UInt8*?) : UInt8*
+      if (region = @lock.read { @regions.last? }) && (address = yield region)
         return address
       end
       region = new_region
-      header = object_id
-      region.write_header(pointerof(header).as(UInt8*).to_slice(8))
-      address = region.write(code) || raise CompilationError.new("Function is too large to compile")
+      address = (yield region) || raise CompilationError.new("Function is too large to compile")
       @lock.write { @regions << region }
       address
     end
 
-    private def new_region : Asm::ExecutableRegion
-      Asm::ExecutableRegion.new
+    private def new_region : Region
+      Region.new(self)
     rescue error : Asm::MemoryError
       raise CompilationError.new("No memory for code: #{error.message}")
     end
@@ -167,19 +203,14 @@ module Awsm::JIT
     # code. Returns nil for addresses in `Stubs`.
     def self.find(address : UInt64) : Location?
       header = Pointer(UInt64).new(address & ~(Asm::ExecutableRegion::SIZE - 1)).value
-      Pointer(Void).new(header).as(ModuleCode).find(address) unless header == 0
-    end
-
-    protected def find(address : UInt64) : Location?
-      placed = @lock.read do
-        following = @placed.bsearch_index { |other| other.start >= address } || @placed.size
-        following == 0 ? nil : @placed[following - 1]
-      end
+      return if header == 0
+      region = Pointer(Void).new(header).as(Region)
+      placed = region.before?(address)
       return unless placed && address <= placed.stop
       offset = address - placed.start
       sites = placed.function.sites
       site = sites.bsearch { |candidate| candidate.offset >= offset }
-      Location.new(placed.function, site && site.offset == offset ? site.position : 0_u32, placed.start, @info.module)
+      Location.new(placed.function, site && site.offset == offset ? site.position : 0_u32, placed.start, region.code.info.module)
     end
   end
 

@@ -31,6 +31,22 @@ module Awsm::JIT
       end
     end
 
+    # How many words there are to look at.
+    def words : Int32
+      @words.size
+    end
+
+    # Becomes a copy of *other*, which has the same size.
+    def replace(other : BitSet) : self
+      @words.copy_from(other.@words)
+      self
+    end
+
+    # Adds the members of *other*.
+    def merge(other : BitSet) : Nil
+      @words.each_with_index { |word, i| @words[i] = word | other.@words[i] }
+    end
+
     # Adds the members of *other* that are not in *except*, and returns whether
     # there were any new ones.
     def merge(other : BitSet, except : BitSet) : Bool
@@ -74,8 +90,20 @@ module Awsm::JIT
       Clobbers
     end
 
-    # Functions with more work than this keep all values in slots.
+    # Bits for the values that are live between blocks. Functions that need more
+    # keep all values in slots.
     private MAX_BITS = 256_i64 * 1024 * 1024
+
+    # Steps for finding out what is live where, and more for each instruction. That
+    # takes quadratic time in the worst case, and then all values stay in slots.
+    private MAX_STEPS             = 1_000_000_i64
+    private STEPS_PER_INSTRUCTION =       500_i64
+    # Steps that take about as long as a unit of `Work`.
+    private STEPS_PER_WORK = 128_i64
+
+    # Raised when finding a register for every value would take too long.
+    private class TooComplex < Exception
+    end
 
     # Register of each value, or -1.
     getter assigned : Array(Int32)
@@ -97,6 +125,8 @@ module Awsm::JIT
       constraints = function.insts.map { |inst| yield inst }
       allocation.allocate(int_registers, float_registers, constraints)
       allocation
+    rescue TooComplex
+      slots_only(function)
     end
 
     private class Block
@@ -112,6 +142,12 @@ module Awsm::JIT
     end
 
     @intervals : Array(Interval)
+    # Reused for what is live at the end of a block with several successors.
+    @after = BitSet.new(0)
+    # Steps left.
+    @steps : Int64
+    # Steps that `Work` does not know about yet.
+    @uncounted = 0_i64
 
     protected def initialize(@function : IR::Function)
       @assigned = Array.new(@function.registers.size, -1)
@@ -121,9 +157,22 @@ module Awsm::JIT
       # Position of each value among those live between blocks.
       @global = [] of Int32
       @pinned = BitSet.new(@function.registers.size)
+      @work = Work.current?
+      @steps = MAX_STEPS + STEPS_PER_INSTRUCTION * @function.insts.size
+    end
+
+    private def spend_steps(count : Int) : Nil
+      raise TooComplex.new if (@steps -= count) < 0
+      return unless work = @work
+      @uncounted += count
+      return if @uncounted < STEPS_PER_WORK
+      work.spend(@uncounted // STEPS_PER_WORK)
+      @uncounted %= STEPS_PER_WORK
     end
 
     protected def allocate(int_registers, float_registers, constraints : Array(Constraint)) : Nil
+      # The passes below take a constant number of looks at every instruction.
+      @work.try(&.spend(2_i64 * @function.insts.size))
       blocks = find_blocks
       return unless live_in = find_live_values(blocks)
       weights = instruction_weights
@@ -146,7 +195,7 @@ module Awsm::JIT
       add = ->(register : Int32) { live << register if @assigned[register] >= 0 && !live.includes?(register) }
       blocks.each do |block|
         live.clear
-        block.successors.each { |s| live_in[s].each { |n| add.call(@global[n]) } }
+        each_live_after(block, live_in) { |n| add.call(@global[n]) }
         block.last.downto(block.first) do |i|
           inst = insts[i]
           live.delete(inst.dst) if inst.dst >= 0
@@ -255,6 +304,8 @@ module Awsm::JIT
       width = @global.size
       return if width.to_i64 * blocks.size > MAX_BITS
 
+      @after = BitSet.new(width)
+      spend_steps(blocks.size.to_i64 * @after.words)
       defined = Array.new(blocks.size) { BitSet.new(width) }
       live_in = Array.new(blocks.size) { BitSet.new(width) }
       blocks.each_with_index do |block, b|
@@ -289,6 +340,7 @@ module Awsm::JIT
       queued = Array.new(blocks.size, true)
       while b = pending.pop?
         queued[b] = false
+        spend_steps((predecessors[b].size.to_i64 + throwers[b].size) * live_in[b].words)
         predecessors[b].each { |p| enqueue(p, pending, queued) if live_in[p].merge(live_in[b], except: defined[p]) }
         # An exception may be thrown before the block defines anything, so what
         # the handler reads has to be there from the start.
@@ -332,10 +384,9 @@ module Awsm::JIT
       insts = @function.insts
       @function.local_count.times { |i| lengthen(i, -1) if @initial_locals.includes?(i) }
       blocks.each_with_index do |block, b|
+        spend_steps(live_in[b].words)
         live_in[b].each { |n| lengthen(@global[n], 2 * block.first) }
-        block.successors.each do |s|
-          live_in[s].each { |n| lengthen(@global[n], 2 * block.last + 1) }
-        end
+        each_live_after(block, live_in) { |n| lengthen(@global[n], 2 * block.last + 1) }
         (block.first..block.last).each do |i|
           inst = insts[i]
           read = constraints[i].early_result? ? 2 * i + 1 : 2 * i
@@ -343,6 +394,23 @@ module Awsm::JIT
           lengthen(inst.dst, 2 * i + 1, weights[i]) if inst.dst >= 0
         end
       end
+    end
+
+    # Yields the positions in `@global` of what is live when *block* ends, each once.
+    private def each_live_after(block : Block, live_in : Array(BitSet), & : Int32 ->) : Nil
+      return if block.successors.empty?
+      after = live_in[block.successors[0]]
+      spend_steps((block.successors.size.to_i64 + 1) * after.words)
+      if block.successors.size > 1
+        after = @after.replace(after)
+        block.successors.each(start: 1, count: block.successors.size - 1) { |s| after.merge(live_in[s]) }
+      end
+      count = 0
+      after.each do |n|
+        count += 1
+        yield n
+      end
+      spend_steps(count)
     end
 
     private def lengthen(register : Int32, at : Int32, weight : Int64 = 0_i64) : Nil

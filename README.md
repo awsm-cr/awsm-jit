@@ -11,6 +11,7 @@ This is the compiler behind [`awsm-runtime`](https://github.com/awsm-cr/awsm-run
 - Has two tiers: baseline code for functions that run rarely, and code with register allocation for those that contain loops or run often.
 - Counts instructions only if asked to. Otherwise no code for it is generated.
 - Lets other fibers run during long computations.
+- Counts the work of compiling for an `Awsm::WorkLimit`, which can also stop it. Functions that would take quadratic time to allocate registers for do without them.
 - Checks bounds explicitly. No signal handlers, no C.
 
 CI runs the [official testsuite](https://github.com/awsm-cr/awsm/tree/main/conformance) with every change, on both architectures and with each tier.

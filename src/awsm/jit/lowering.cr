@@ -98,8 +98,13 @@ module Awsm::JIT
 
     @types : Types::ResolvedTypes
 
+    # Work that every function takes, however small it is.
+    private WORK = 20
+
     protected def initialize(@mod : ModuleInfo, index : UInt32, @metered : Bool)
       @types = @mod.types
+      @work = Work.current?
+      spend(WORK)
       @function = IR::Function.new(index)
       @stack = [] of Operand
       # Entries of the stack below this one mirror no local.
@@ -140,7 +145,12 @@ module Awsm::JIT
 
     private def emit(op : IR::Op, **fields) : Nil
       too_large if @function.insts.size >= MAX_SIZE
+      spend(1)
       @function.insts << IR::Inst.new(op, **fields, position: @position)
+    end
+
+    private def spend(amount : Int32) : Nil
+      @work.try(&.spend(amount))
     end
 
     private def reserve(slots : Int32) : Nil
@@ -154,6 +164,7 @@ module Awsm::JIT
 
     private def new_register(reg_class : IR::RegClass, slot : Int32) : Int32
       too_large if @function.registers.size >= MAX_SIZE
+      spend(1)
       @function.registers << IR::Register.new(reg_class, slot)
       @function.registers.size - 1
     end
@@ -335,6 +346,7 @@ module Awsm::JIT
           i.upto(body.size - 1) { |j| skip(body[j]) }
           return
         end
+        spend(1)
         @position = @count
         @count += 1
         @cost += 1 if @metered
@@ -344,6 +356,7 @@ module Awsm::JIT
 
     # Counts instructions that are not lowered.
     private def skip(inst : AST::Instruction) : Nil
+      spend(1)
       @count += 1
       case inst
       when AST::BlockInstruction, AST::TryTableInstruction
@@ -420,6 +433,7 @@ module Awsm::JIT
     # Whether a branch only has to jump.
     private def plain_branch?(block : Block) : Bool
       return false unless block.label
+      spend(block.targets.size // 4)
       first = @stack.size - block.targets.size
       block.targets.each_with_index.all? do |target, i|
         operand = @stack[first + i]
@@ -453,6 +467,7 @@ module Awsm::JIT
 
     private def emit_return : Nil
       types = @blocks.first.types
+      spend(types.size // 4)
       values = @stack.last(types.size)
       detached = @detached
       spill_to_frame_start(types)
@@ -544,6 +559,7 @@ module Awsm::JIT
     private def lower_loop(inst : AST::BlockInstruction, params) : Nil
       detach_locals(0)
       height = @stack.size - params.size
+      spend(params.size // 4)
       targets = params.map_with_index do |_, i|
         operand = @stack[height + i]
         register = use(operand)
@@ -564,6 +580,7 @@ module Awsm::JIT
     private def lower(inst : AST::IfInstruction) : Nil
       params, results = signature(inst.block_type)
       condition = pop_condition
+      spend(params.size // 4)
       detach_locals(0)
       block = open_block(params, results)
       block.branched = true
@@ -620,6 +637,7 @@ module Awsm::JIT
 
     private def lower(inst : AST::BrTableInstruction) : Nil
       index = pop_register
+      spend(inst.labels.size)
       landings = {} of UInt32 => Int32
       trampolines = [] of {Int32, Block}
       (inst.labels + [inst.default_label]).uniq.each do |depth|

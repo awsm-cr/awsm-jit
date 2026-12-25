@@ -16,7 +16,9 @@ describe Awsm::JIT::ModuleCode do
     Awsm::JIT::Tier.each do |tier|
       code = code(tier)
       lazy = code.entry(1)
+      code.compiled?(1).should be_nil
       compiled = code.compile(1)
+      code.compiled?(1).should eq compiled
       compiled.should_not eq lazy
       code.entry(1).should eq compiled
       code.compile(1).should eq compiled
