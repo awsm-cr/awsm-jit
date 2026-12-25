@@ -48,6 +48,19 @@ Other threads can grow a shared memory at any time, so the known size of memory 
 
 Atomic instructions check alignment, then bounds, and are sequentially consistent: `ldar`, `stlr` and loops of `ldaxr` and `stlxr` on AArch64, plain loads and locked instructions on x86-64. No pass removes or reorders them.
 
+## Speculative execution
+
+A processor may run past a check before it knows the outcome. So whatever a check protects also becomes harmless without a branch, with `csel` or `cmov` right after the jump to the trap, while the flags are the same:
+
+- **Memories.** The address of an access becomes 0 if the memory always has at least offset and size of the access. Otherwise the sum of base, address and offset does. If later accesses can do without a check thanks to this one, it is the register with the address that is cleared, and its slot no longer counts as a copy. Otherwise it is a scratch register, so that computing the next address need not wait for the check.
+- **Tables and arrays.** The address of the element becomes 0. The size of a null array is read before it is known to be null, from an address where nothing is mapped.
+- **References** whose type a cast, a `catch` or an indirect call has compared (`IR::Op::Guard`). Subtyping looks at a fixed place in the list of ancestors, which has at least `MIN_ANCESTORS` entries, so that only deep types need a check of the depth, and a guard after it.
+- **`br_table`** clears nothing: it replaces a high index by that of the default.
+
+Barriers follow returns and indirect jumps, where they are never executed.
+
+`spec/speculation_spec.cr` decodes machine code and follows every value from operands to addresses. It fails if an access or jump uses one that no guard cleared, or if a guard tests another condition than the branch before it. New instructions that check something belong there. With `-Dawsm_no_speculation_guards` it expects to find what is missing.
+
 ## Traps, exceptions and yielding
 
 Generated code checks addresses and operands explicitly and never relies on signals. A trap leaves all native frames at once by restoring the stack pointer that `Stub::Enter` saved.

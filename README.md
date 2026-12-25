@@ -13,6 +13,7 @@ This is the compiler behind [`awsm-runtime`](https://github.com/awsm-cr/awsm-run
 - Lets other fibers run during long computations.
 - Counts the work of compiling for an `Awsm::WorkLimit`, which can also stop it. Functions that would take quadratic time to allocate registers for do without them.
 - Checks bounds explicitly. No signal handlers, no C.
+- Keeps processors that run ahead of a check from using what it rejects. `-Dawsm_no_speculation_guards` turns that off. See [what this covers](https://github.com/awsm-cr/awsm/blob/main/SECURITY.md#side-channels).
 
 CI runs the [official testsuite](https://github.com/awsm-cr/awsm/tree/main/conformance) with every change, on both architectures and with each tier.
 
