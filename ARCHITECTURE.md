@@ -54,16 +54,25 @@ Code for the shared-everything-threads proposal reads and writes globals, tables
 
 ## Speculative execution
 
-A processor may run past a check before it knows the outcome. So whatever a check protects also becomes harmless without a branch, with `csel` or `cmov` right after the jump to the trap, while the flags are the same:
+A processor may run past a check before it knows the outcome. What it could reach then must be harmless.
 
-- **Memories.** The address of an access becomes 0 if the memory always has at least offset and size of the access. Otherwise the sum of base, address and offset does. If later accesses can do without a check thanks to this one, it is the register with the address that is cleared, and its slot no longer counts as a copy. Otherwise it is a scratch register, so that computing the next address need not wait for the check.
+**Memories with 32-bit addresses** need nothing but the bounds check for that. Whoever creates one reserves `RESERVED_MEMORY` bytes of address space from its base on, whatever its size and maximum are: 4 GiB for the address, and `RESERVED_OFFSETS` (32 MiB) for the offset and size of the access. All of it is the memory's own or inaccessible. Two things must stay true for this:
+
+- The base comes from the register for the first memory, or from what the instance knows about the memory, never from anything a guess could change.
+- The index is 32 bits wide in the instruction that computes the address (`uxtw` on `aarch64`), or in the one before it (`mov` of 32 bits on `x86_64`). Every 32-bit value in a register or slot has a high half of zeros, but the address does not rely on it, because a processor may also guess that a slot has the value it had before.
+
+The bounds check still decides what the program does. No signal is ever handled.
+
+**Everything else** that a check protects is made harmless without a branch, with `csel` or `cmov` right after the jump to the trap, while the flags are the same:
+
+- **Memories with 64-bit addresses, and accesses that end more than `RESERVED_OFFSETS` after their address.** The address becomes 0 if the memory always has at least offset and size of the access. Otherwise the sum of base, address and offset does. If later accesses can do without a check thanks to this one, it is the register with the address that is cleared, and its slot no longer counts as a copy. Otherwise it is a scratch register, so that computing the next address need not wait for the check.
 - **Tables and arrays.** The address of the element becomes 0. The size of a null array is read before it is known to be null, from an address where nothing is mapped.
 - **References** whose type a cast, a `catch` or an indirect call has compared (`IR::Op::Guard`). Subtyping looks at a fixed place in the list of ancestors, which has at least `MIN_ANCESTORS` entries, so that only deep types need a check of the depth, and a guard after it.
 - **`br_table`** clears nothing: it replaces a high index by that of the default.
 
 Barriers follow returns and indirect jumps, where they are never executed.
 
-`spec/speculation_spec.cr` decodes machine code and follows every value from operands to addresses. It fails if an access or jump uses one that no guard cleared, or if a guard tests another condition than the branch before it. New instructions that check something belong there. With `-Dawsm_no_speculation_guards` it expects to find what is missing.
+`spec/speculation_spec.cr` decodes machine code and follows every value from operands to addresses. It fails if an access or jump uses one that no guard cleared, or if a guard tests another condition than the branch before it. For memories with 32-bit addresses it follows which range each register can have, and accepts an access without a guard only if all of that range is reserved. New instructions that check something belong there. With `-Dawsm_no_speculation_guards` it expects to find what is missing.
 
 ## Traps, exceptions and yielding
 

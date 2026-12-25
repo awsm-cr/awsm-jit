@@ -40,9 +40,19 @@ struct MachineInstruction
   getter? sets_flags : Bool
   # Whether what is in memory is the target of the jump.
   getter? through_memory : Bool
+  # If `dst` is a sum of 64 bits: what is added to `sources`. For constants, the
+  # value or the part of it that is written.
+  getter addend : Int64?
+  # The bits of `dst` that a constant leaves as they are.
+  getter keeps : UInt64
+  # Whether only the low half of the index, or of the last source, counts.
+  getter? narrow : Bool
+  # What the index is multiplied with.
+  getter scale : Int32
 
   def initialize(@kind, @dst = -1, @sources = [] of Int32, *, @second_dst = -1, @base = -1, @index = -1, @offset = 0_i64,
-                 @stored = -1, @condition = -1, @sets_flags = false, @through_memory = false)
+                 @stored = -1, @condition = -1, @sets_flags = false, @through_memory = false, @addend = nil,
+                 @keeps = 0_u64, @narrow = false, @scale = 1)
   end
 end
 
@@ -95,10 +105,14 @@ struct AArch64Decoder
     when word & 0x7fe00c00 == 0x1a800000
       MachineInstruction.new(:select, rd, [rn, rm], condition: field(word, 12, 4))
     when word & 0x1f000000 == 0x10000000 then MachineInstruction.new(:constant, rd) # adr
-    when word & 0x1f800000 == 0x12800000 then MachineInstruction.new(:constant, rd) # mov
-    when word & 0x7fe0ffe0 == 0x2a0003e0 then MachineInstruction.new(:move, rd, [rm])
+    when word & 0x1f800000 == 0x12800000 then constant(word)
+    when word & 0x7fe0ffe0 == 0x2a0003e0 then MachineInstruction.new(:move, rd, [rm], narrow: word.bit(31) == 0)
     when word & 0x1f800000 == 0x11000000
-      MachineInstruction.new(:compute, word.bit(29) == 1 && rd == ZERO ? -1 : rd, [rn], sets_flags: word.bit(29) == 1)
+      addend = field(word, 10, 12).to_i64 << (word.bit(22) == 1 ? 12 : 0) if word.bit(31) == 1
+      addend = -addend if addend && word.bit(30) == 1
+      MachineInstruction.new(:compute, word.bit(29) == 1 && rd == ZERO ? -1 : rd, [rn], sets_flags: word.bit(29) == 1, addend: addend)
+    when word & 0xffe0fc00 == 0x8b204000 || word & 0xffe0fc00 == 0x8b000000 # add, of the low half or all
+      MachineInstruction.new(:compute, rd, [rn, rm], addend: 0_i64, narrow: word.bit(21) == 1)
     when word & 0x1f800000 == 0x12000000
       flags = field(word, 29, 2) == 3
       MachineInstruction.new(:compute, flags && rd == ZERO ? -1 : rd, [rn], sets_flags: flags)
@@ -117,6 +131,17 @@ struct AArch64Decoder
     when word & 0x9fe0fc00 == 0x0e003c00 then MachineInstruction.new(:compute, rd) # umov
     else                                      MachineInstruction.new(:other)
     end
+  end
+
+  # movn, movz or movk
+  private def constant(word : UInt32) : MachineInstruction
+    shift = 16 * field(word, 21, 2)
+    value = field(word, 5, 16).to_u64 << shift
+    operation = field(word, 29, 2)
+    value = ~value if operation == 0
+    value &= UInt32::MAX if word.bit(31) == 0
+    keeps = operation == 3 ? ~(0xffff_u64 << shift) : 0_u64
+    MachineInstruction.new(:constant, field(word, 0), addend: value.to_i64!, keeps: keeps)
   end
 
   private def access(word : UInt32) : MachineInstruction
@@ -141,7 +166,9 @@ struct AArch64Decoder
         MachineInstruction.new(:access, load && !float ? rt : -1, base: rn, offset: signed(field(word, 12, 9), 9),
           stored: !load && !float && size == 3 ? rt : -1)
       elsif field(word, 10, 2) == 2
-        MachineInstruction.new(:access, load && !float ? rt : -1, base: rn, index: rm)
+        shift = float && word.bit(23) == 1 ? 4 : size
+        MachineInstruction.new(:access, load && !float ? rt : -1, base: rn, index: rm, narrow: field(word, 13, 3) == 2,
+          scale: 1 << (word.bit(12) == 1 ? shift : 0))
       else # atomic
         MachineInstruction.new(:access, rt, base: rn)
       end
@@ -164,6 +191,7 @@ class X86Decoder
   @rm : Int32?
   @base = -1
   @index = -1
+  @scale = 1
   @offset = 0_i64
   @distance = 0_i64
 
@@ -196,7 +224,7 @@ class X86Decoder
     byte = byte()
     mod, low = byte >> 6, (byte & 7).to_i32
     @reg = ((byte >> 3) & 7).to_i32 | (@rex & 4).to_i32 << 1
-    @rm, @base, @index, @offset = nil, -1, -1, 0_i64
+    @rm, @base, @index, @scale, @offset = nil, -1, -1, 1, 0_i64
     extension = (@rex & 1).to_i32 << 3
     return @rm = low | extension if mod == 3
     if low == 4
@@ -204,6 +232,7 @@ class X86Decoder
       low = (sib & 7).to_i32
       index = ((sib >> 3) & 7).to_i32 | (@rex & 2).to_i32 << 2
       @index = index unless index == 4
+      @scale = 1 << (sib >> 6)
     end
     if low == 5 && mod == 0
       @offset = immediate(4)
@@ -217,7 +246,7 @@ class X86Decoder
   # operand there.
   private def compute(dst : Int32, sources : Array(Int32), flags : Bool = true) : MachineInstruction
     return MachineInstruction.new(:compute, dst, sources, sets_flags: flags) if @rm
-    MachineInstruction.new(:access, dst, sources, base: @base, index: @index, offset: @offset, sets_flags: flags)
+    MachineInstruction.new(:access, dst, sources, base: @base, index: @index, scale: @scale, offset: @offset, sets_flags: flags)
   end
 
   private def decode : MachineInstruction
@@ -241,12 +270,14 @@ class X86Decoder
     when 0x58..0x5f then return MachineInstruction.new(:compute, low)
     when 0x70..0x7f then @distance = immediate(1); return MachineInstruction.new(:branch, condition: (opcode & 15).to_i32)
     when 0x98, 0x99 then return MachineInstruction.new(:compute, 2)
-    when 0xb8..0xbf then immediate(@wide ? 8 : 4); return MachineInstruction.new(:constant, low)
-    when 0xc3       then return MachineInstruction.new(:return)
-    when 0xcc       then return MachineInstruction.new(:barrier)
-    when 0xe8       then immediate(4); return MachineInstruction.new(:call)
-    when 0xe9       then @distance = immediate(4); return MachineInstruction.new(:jump)
-    when 0xeb       then @distance = immediate(1); return MachineInstruction.new(:jump)
+    when 0xb8..0xbf
+      value = immediate(@wide ? 8 : 4)
+      return MachineInstruction.new(:constant, low, addend: @wide ? value : value & UInt32::MAX)
+    when 0xc3 then return MachineInstruction.new(:return)
+    when 0xcc then return MachineInstruction.new(:barrier)
+    when 0xe8 then immediate(4); return MachineInstruction.new(:call)
+    when 0xe9 then @distance = immediate(4); return MachineInstruction.new(:jump)
+    when 0xeb then @distance = immediate(1); return MachineInstruction.new(:jump)
     when 0x00..0x3f
       return decode_unknown(opcode) if opcode & 7 >= 4
       modrm
@@ -255,6 +286,9 @@ class X86Decoder
       return compute(-1, [@reg, @rm || -1]) if compare
       # The shortest way to write zero.
       return MachineInstruction.new(:constant, @reg, sets_flags: true) if opcode >> 3 == 6 && @rm == @reg
+      if opcode == 0x01 && @wide && (register = @rm)
+        return MachineInstruction.new(:compute, register, [@reg, register], sets_flags: true, addend: 0_i64)
+      end
       return compute(to_register ? @reg : @rm || -1, [@reg, @rm || -1])
     when 0x63       then modrm; return load_or_move(@reg)
     when 0x69       then modrm; immediate(number); return compute(@reg, [@rm || -1])
@@ -266,22 +300,23 @@ class X86Decoder
     when 0x88, 0x89
       modrm
       if register = @rm
-        return MachineInstruction.new(:move, register, [@reg])
+        return MachineInstruction.new(:move, register, [@reg], narrow: !@wide && opcode == 0x89)
       end
-      return MachineInstruction.new(:access, base: @base, index: @index, offset: @offset, stored: @wide ? @reg : -1)
+      return MachineInstruction.new(:access, base: @base, index: @index, scale: @scale, offset: @offset, stored: @wide ? @reg : -1)
     when 0x8a, 0x8b then modrm; return load_or_move(@reg)
     when 0x8d
       modrm
       parts = [@base, @index].reject(-1)
-      return parts.empty? ? MachineInstruction.new(:constant, @reg) : MachineInstruction.new(:compute, @reg, parts)
+      return MachineInstruction.new(:constant, @reg) if parts.empty?
+      return MachineInstruction.new(:compute, @reg, parts, addend: @wide && @scale == 1 ? @offset : nil)
     when 0xc0, 0xc1 then modrm; immediate(1); return compute(@rm || -1, [@rm || -1])
     when 0xd0..0xd3 then modrm; return compute(@rm || -1, [@rm || -1])
-    when 0xc6       then modrm; immediate(1); return MachineInstruction.new(:access, base: @base, index: @index, offset: @offset)
+    when 0xc6       then modrm; immediate(1); return MachineInstruction.new(:access, base: @base, index: @index, scale: @scale, offset: @offset)
     when 0xc7
       modrm
       immediate(number)
       return MachineInstruction.new(:constant, @rm.not_nil!) if @rm
-      return MachineInstruction.new(:access, base: @base, index: @index, offset: @offset)
+      return MachineInstruction.new(:access, base: @base, index: @index, scale: @scale, offset: @offset)
     when 0xf6, 0xf7
       modrm
       operation = @reg & 7
@@ -296,7 +331,7 @@ class X86Decoder
         return decode_unknown(opcode)
       end
       return MachineInstruction.new(call ? MachineInstruction::Kind::CallIndirect : MachineInstruction::Kind::JumpIndirect,
-        base: @rm || @base, index: @index, offset: @offset, through_memory: @rm.nil?)
+        base: @rm || @base, index: @index, scale: @scale, offset: @offset, through_memory: @rm.nil?)
     end
     decode_unknown(opcode)
   end
@@ -305,7 +340,7 @@ class X86Decoder
     if register = @rm
       return MachineInstruction.new(:move, dst, [register])
     end
-    MachineInstruction.new(:access, dst, base: @base, index: @index, offset: @offset)
+    MachineInstruction.new(:access, dst, base: @base, index: @index, scale: @scale, offset: @offset)
   end
 
   private def decode_0f(prefix : UInt8) : MachineInstruction

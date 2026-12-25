@@ -99,6 +99,17 @@ module Awsm::JIT
   # code reads that many without looking at the depth.
   MIN_ANCESTORS = 8
 
+  # How far after its 32-bit address an access may end to need no guard against
+  # speculative execution. Few have a higher offset.
+  RESERVED_OFFSETS = 32_u64 << 20
+
+  # Address space that every memory with 32-bit addresses must own from its base
+  # on, however small it is. Whatever such an address and an offset up to
+  # `RESERVED_OFFSETS` lead to is then in the memory or inaccessible, so a processor
+  # that runs ahead of the bounds check reaches nothing else. Generated code
+  # relies on it.
+  RESERVED_MEMORY = (4_u64 << 30) + RESERVED_OFFSETS
+
   # Kind of a heap object, stored in `Abi::TypeInfo`.
   enum ObjectKind : UInt32
     Function

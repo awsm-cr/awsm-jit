@@ -726,8 +726,9 @@ module Awsm::JIT
 
     # :section: Memories, tables and objects
 
-    # Where a checked access goes: `base + index` or `base + offset`.
-    private record Address, base : UInt32, index : UInt32?, offset : Int64
+    # Where a checked access goes: `base + index` or `base + offset`. If *narrow*,
+    # only the low half of the index counts.
+    private record Address, base : UInt32, index : UInt32?, offset : Int64, narrow : Bool = false
 
     # Checks that *size* bytes at *address* plus the offset are in bounds.
     private def memory_address(inst : IR::Inst, address : UInt32, size : Int32) : Address
@@ -739,7 +740,7 @@ module Awsm::JIT
       ending = inst.imm &+ size
       if inst.imm <= UInt32::MAX && checked?(inst.a, inst.aux, ending)
         masm.ldr(T1, T1) if inst.aux != 0
-        return present_address(base, address, inst.imm, size)
+        return present_address(base, address, inst.imm, size, narrow?(inst.aux))
       end
 
       out_of_bounds = trap_label(TrapCode::MemoryOutOfBounds)
@@ -751,7 +752,7 @@ module Awsm::JIT
         inst.flag ? masm.adds_imm(true, T0, address, ending) : masm.add_imm(true, T0, address, ending)
       else
         masm.mov_imm(T0, ending)
-        inst.flag ? masm.adds(true, T0, address, T0) : masm.add(true, T0, address, T0)
+        inst.flag ? masm.adds(true, T0, address, T0) : masm.add_narrow(T0, T0, address)
       end
       # The highest number is always out of bounds.
       masm.csinv(true, T0, T0, ZR, Cond::LO) if inst.flag
@@ -765,7 +766,14 @@ module Awsm::JIT
         masm.cmp(true, T0, limit)
         shared?(0) ? check_grown(out_of_bounds) : emit_jump_if(Test.new(Cond::HI.value), out_of_bounds)
       end
-      if !GUARDED
+      if reserved?(inst.aux, ending)
+        @checked[inst.a] = Checked.new(inst.aux, ending)
+        if Asm::AArch64.arith_imm?(ending) || direct_offset?(inst.imm, size)
+          return present_address(base, address, inst.imm, size, true)
+        end
+        masm.add(true, T0, T0, base)
+        Address.new(T0, nil, -size.to_i64)
+      elsif !GUARDED
         remember_check(inst, ending) if inst.imm <= UInt32::MAX
         return Address.new(base, address, 0_i64) if inst.imm == 0
         masm.add(true, T0, T0, base)
@@ -786,12 +794,17 @@ module Awsm::JIT
     end
 
     # Address of *size* bytes in bounds. *base* may be T1 and *index* T0.
-    private def present_address(base : UInt32, index : UInt32, offset : UInt64, size : Int32) : Address
-      return Address.new(base, index, 0_i64) if offset == 0
-      masm.add(true, T0, base, index)
-      return Address.new(T0, nil, offset.to_i64) if offset < 256 || (offset < 4096 * size && offset % size == 0)
+    private def present_address(base : UInt32, index : UInt32, offset : UInt64, size : Int32, narrow : Bool = false) : Address
+      return Address.new(base, index, 0_i64, narrow) if offset == 0
+      narrow ? masm.add_narrow(T0, base, index) : masm.add(true, T0, base, index)
+      return Address.new(T0, nil, offset.to_i64) if direct_offset?(offset, size)
       masm.mov_imm(T1, offset)
       Address.new(T0, T1, 0_i64)
+    end
+
+    # Whether loads and stores have room for *offset*.
+    private def direct_offset?(offset : UInt64, size : Int32) : Bool
+      offset < 256 || (offset < 4096 * size && offset % size == 0)
     end
 
     # Goes to *out_of_bounds* if T0 is above the current size of the first memory,
@@ -819,7 +832,7 @@ module Awsm::JIT
 
     private def at(address : Address, size : Int32, opc : UInt32, register : UInt32, fp : Bool = false) : Nil
       if index = address.index
-        masm.ldst_reg(size, opc, register, address.base, index, fp)
+        masm.ldst_reg(size, opc, register, address.base, index, fp, narrow: address.narrow)
       else
         masm.ldst(size, opc, register, address.base, address.offset, fp) || raise "BUG: unencodable offset"
       end
@@ -827,7 +840,7 @@ module Awsm::JIT
 
     private def vector_at(address : Address, load : Bool, register : UInt32) : Nil
       if index = address.index
-        masm.ldst_q_reg(load, register, address.base, index)
+        masm.ldst_q_reg(load, register, address.base, index, address.narrow)
       else
         masm.ldst_q(load, register, address.base, address.offset) || raise "BUG: unencodable offset"
       end

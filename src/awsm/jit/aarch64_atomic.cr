@@ -112,7 +112,7 @@ module Awsm::JIT
       check_alignment(inst, address, size)
       target = memory_address(inst, address, 1 << size)
       if index = target.index
-        masm.add(true, T0, target.base, index)
+        target.narrow ? masm.add_narrow(T0, target.base, index) : masm.add(true, T0, target.base, index)
       elsif target.offset < 0
         masm.sub_imm(true, T0, target.base, (-target.offset).to_u64)
       else

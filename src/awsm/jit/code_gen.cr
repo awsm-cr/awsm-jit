@@ -312,6 +312,18 @@ module Awsm::JIT
       @clean.delete(inst.a)
     end
 
+    # Whether only the low half of an address in *memory* counts. The high half of
+    # every 32-bit value in a register or slot is zero.
+    private def narrow?(memory : Int32) : Bool
+      !@mod.memories[memory].memory64?
+    end
+
+    # Whether accesses that end *ending* bytes after an address in *memory* stay in
+    # its reserved address space, so that only the check itself is needed.
+    private def reserved?(memory : Int32, ending : UInt64) : Bool
+      narrow?(memory) && ending <= RESERVED_OFFSETS
+    end
+
     # Whether a memory always has at least *size* bytes.
     private def always_present?(memory : Int32, size : UInt64) : Bool
       (size - 1) // WASM_PAGE < @mod.memories[memory].limits.min

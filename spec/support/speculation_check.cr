@@ -27,12 +27,43 @@ class SpeculationCheck
     end
   end
 
+  # What is known about the number in a register: that it is in a range, counted
+  # from the base of a memory with 32-bit addresses if *memory*, or that it is the
+  # address of what the instance knows about such a memory.
+  record Place, low : Int64, high : Int64, memory = false, description = false do
+    # Any 32-bit value.
+    def self.narrow : Place
+      new(0, UInt32::MAX.to_i64)
+    end
+
+    def self.base : Place
+      new(0, 0, memory: true)
+    end
+
+    # nil if nothing is known about the sum, or if it is not in a memory.
+    def +(other : Place) : Place?
+      return if description || other.description || (memory && other.memory)
+      low, high = @low &+ other.low, @high &+ other.high
+      Place.new(low, high, memory || other.memory) if {low, high}.all? { |bound| bound.abs < LIMIT }
+    end
+
+    # Far from any overflow.
+    LIMIT = 1_i64 << 40
+
+    # Whether all of it belongs to the memory, accessible or not.
+    def reserved? : Bool
+      memory && low >= 0 && high < Awsm::JIT::RESERVED_MEMORY
+    end
+  end
+
   # What is wrong, by the number of the instruction.
   getter problems = [] of String
   # Jumps after which nothing stops a processor that runs on, by their number.
   getter unstopped = [] of Int32
   # Accesses at addresses that needed a guard and have one.
   getter guarded = 0
+  # Accesses that a memory with 32-bit addresses has reserved address space for.
+  getter reserved = 0
   # Indirect jumps and calls in the same position.
   getter jumps = 0
   # Conditional branches.
@@ -47,6 +78,11 @@ class SpeculationCheck
   @context : Int32
   @registers = Array(Origin).new(32, Origin::Value)
   @slots = {} of Int64 => Origin
+  # Known until the next branch that leads here.
+  @places = Array(Place?).new(32, nil)
+  # Where the instance has the addresses of its 32-bit memories.
+  @memories = [] of Int64
+  @instance : Int32
   @position = 0
   # States at branches, by their target.
   @arriving = {} of Int32 => Array({Array(Origin), Hash(Int64, Origin)})
@@ -57,11 +93,17 @@ class SpeculationCheck
   @branch : Int32?
   @compared = false
   @unprotected_end = false
+  # Whether the first memory has 32-bit addresses.
+  @first_reserved : Bool
 
   # Checks *code*. If *references* is false, reading through one also needs a
-  # guard. *table* tells that data follows the first indirect jump.
-  def initialize(code : Bytes, architecture : Awsm::JIT::Architecture, @references = true, @table = false)
+  # guard. *table* tells that data follows the first indirect jump. The memories of
+  # *mod* with 32-bit addresses need no guards where they reserve address space.
+  def initialize(code : Bytes, architecture : Awsm::JIT::Architecture, @references = true, @table = false, mod : Awsm::JIT::ModuleInfo? = nil)
     fixed, frame, memory, function, context = architecture.a_arch64? ? AARCH64 : X86_64
+    @instance = fixed[1].to_i32
+    mod.try &.memories.each_with_index { |type, i| @memories << mod.layout.memories.to_i64 + 8 * i unless type.memory64? }
+    @first_reserved = !mod.nil? && @memories.first? == mod.layout.memories
     @fixed = fixed.map(&.to_i32)
     @frame, @memory, @function, @context = frame.to_i32, memory.to_i32, function.to_i32, context.to_i32
     forget
@@ -90,6 +132,7 @@ class SpeculationCheck
       a.compact_map { |slot, origin| b[slot]?.try { |other| {slot, Math.max(origin, other)} } }.to_h
     end
     @reachable = true
+    forget_places
     @branch = nil
     @compared = false
   end
@@ -107,8 +150,55 @@ class SpeculationCheck
   private def forget : Nil
     @registers.fill(Origin::Value)
     @fixed.each { |register| @registers[register] = Origin::Fixed }
+    forget_places
     @branch = nil
     @compared = false
+  end
+
+  private def forget_places : Nil
+    @places.fill(nil)
+    @places[@memory] = Place.base if @first_reserved
+  end
+
+  # The place of what *inst* writes to its first register.
+  private def place(inst : MachineInstruction) : Place?
+    addend = inst.addend
+    case inst.kind
+    when .move?
+      inst.narrow? ? Place.narrow : @places[inst.sources[0]]
+    when .constant?
+      return unless addend
+      if inst.keeps != 0
+        return unless (old = @places[inst.dst]) && old.low == old.high && !old.memory && !old.description
+        addend |= (old.low.to_u64! & inst.keeps).to_i64!
+      end
+      Place.new(addend, addend)
+    when .compute?
+      return unless addend
+      place_of_sum(inst.sources, inst.narrow?, addend)
+    when .access?
+      return unless inst.index < 0 && inst.sources.empty?
+      if inst.base == @instance
+        Place.new(0, 0, description: true) if inst.offset.in?(@memories)
+      elsif inst.offset == offsetof(Awsm::JIT::Abi::Memory, @base) && inst.base >= 0 && @places[inst.base].try(&.description)
+        Place.base
+      end
+    end
+  end
+
+  # If *narrow*, only the low half of the last register counts.
+  private def place_of_sum(registers : Array(Int32), narrow : Bool, addend : Int64) : Place?
+    return if addend.abs >= Place::LIMIT
+    registers.each_with_index.reduce(Place.new(addend, addend).as(Place?)) do |sum, (register, i)|
+      term = narrow && i == registers.size - 1 ? Place.narrow : @places[register]
+      sum && term ? sum + term : nil
+    end
+  end
+
+  # Whether an access can only reach what its memory has reserved.
+  private def reserved?(inst : MachineInstruction) : Bool
+    return false if inst.scale != 1 || inst.base < 0
+    place_of_sum([inst.base, inst.index].reject(-1), inst.narrow?, inst.offset).try(&.reserved?) || false
   end
 
   private def origin(register : Int32) : Origin
@@ -120,6 +210,7 @@ class SpeculationCheck
   end
 
   private def follow(inst : MachineInstruction) : Nil
+    place = place(inst)
     case inst.kind
     in .constant? then set(inst.dst, Origin::Fixed)
     in .move?     then set(inst.dst, origin(inst.sources[0]))
@@ -154,6 +245,8 @@ class SpeculationCheck
     in .call? then forget
     in .barrier?, .other?
     end
+    {inst.dst, inst.second_dst}.each { |register| @places[register] = nil unless register < 0 || @fixed.includes?(register) }
+    @places[inst.dst] = place unless inst.dst < 0 || @fixed.includes?(inst.dst)
     if inst.sets_flags?
       @branch = nil
       @compared = true
@@ -188,6 +281,10 @@ class SpeculationCheck
     if inst.base == @frame && inst.index < 0
       @slots[inst.offset] = origin(inst.stored) if inst.stored >= 0
       return @slots.fetch(inst.offset, Origin::Value)
+    end
+    if reserved?(inst)
+      @reserved += 1
+      return Origin::Value
     end
     # The one thing there that a check has to follow.
     return Origin::Value if inst.base == @context && inst.offset == offsetof(Awsm::JIT::Abi::Context, @exception)

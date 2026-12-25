@@ -1,70 +1,87 @@
 require "./spec_helper"
 require "./support/speculation_check"
 
-# Functions with accesses that a check protects, and how many of them must be
-# guarded. Every parameter is something that only the guest knows.
+# Functions with accesses that a check protects, how many of them must be guarded,
+# and how many need no guard because the memory has reserved address space for
+# whatever they reach. Every parameter is something that only the guest knows.
 private ACCESSES = {
-  "loads" => {1, <<-WAT},
+  "loads" => {0, 1, <<-WAT},
     (module (memory 1) (func (param i32) (result i32) (i32.load (local.get 0))))
     WAT
-  "loads with an offset" => {1, <<-WAT},
+  "loads with an offset" => {0, 1, <<-WAT},
     (module (memory 1) (func (param i32) (result i64) (i64.load offset=77 (local.get 0))))
     WAT
-  "loads with an offset that instructions have no room for" => {1, <<-WAT},
+  "loads with an offset that instructions have no room for" => {1, 0, <<-WAT},
     (module (memory 40000) (func (param i32) (result i64) (i64.load offset=0x90000001 (local.get 0))))
     WAT
-  "loads from a memory that may be empty" => {1, <<-WAT},
+  "loads with the highest offset that needs no guard" => {0, 2, <<-WAT},
+    (module (memory 1) (memory 600) (func (param i32 i32) (result i32 i64)
+      (i32.load offset=0x1fffffc (local.get 0)) (i64.load 1 offset=0x1fffff8 (local.get 1))))
+    WAT
+  "loads with the lowest offset that needs a guard" => {2, 0, <<-WAT},
+    (module (memory 1) (memory 600) (func (param i32 i32) (result i32 i64)
+      (i32.load offset=0x1fffffd (local.get 0)) (i64.load 1 offset=0x1fffff9 (local.get 1))))
+    WAT
+  "loads with an address of the high half of a number" => {0, 1, <<-WAT},
+    (module (memory 1) (func (param i64) (result i32)
+      (i32.load offset=16 (i32.wrap_i64 (i64.shr_u (local.get 0) (i64.const 3))))))
+    WAT
+  "accesses that need no check after one with a guard" => {1, 2, <<-WAT},
+    (module (memory 1000) (func (param i32) (result i32 i32 i32)
+      (i32.load offset=0x2000000 (local.get 0)) (i32.load offset=8 (local.get 0)) (i32.load (local.get 0))))
+    WAT
+  "loads from a memory that may be empty" => {0, 1, <<-WAT},
     (module (memory 0) (func (param i32) (result i32) (i32.load (local.get 0))))
     WAT
-  "loads whose offset may be out of bounds" => {1, <<-WAT},
+  "loads whose offset may be out of bounds" => {0, 1, <<-WAT},
     (module (memory 1) (func (param i32) (result i32) (i32.load offset=65536 (local.get 0))))
     WAT
-  "loads of floats and vectors" => {3, <<-WAT},
+  "loads of floats and vectors" => {0, 3, <<-WAT},
     (module (memory 1) (func (param i32 i32 i32) (result f32 f64 v128)
       (f32.load (local.get 0)) (f64.load offset=8 (local.get 1)) (v128.load offset=16 (local.get 2))))
     WAT
-  "loads of parts of vectors" => {3, <<-WAT},
+  "loads of parts of vectors" => {0, 3, <<-WAT},
     (module (memory 1) (func (param i32 i32 i32 v128) (result v128 v128 v128)
       (v128.load8_splat (local.get 0)) (v128.load16_lane offset=2 3 (local.get 1) (local.get 3))
       (v128.load32x2_u (local.get 2))))
     WAT
-  "stores" => {4, <<-WAT},
+  "stores" => {0, 4, <<-WAT},
     (module (memory 1) (func (param i32 i32 i32 i32 i64 f64 v128)
       (i32.store8 (local.get 0) (local.get 0)) (i64.store offset=8 (local.get 1) (local.get 4))
       (f64.store (local.get 2) (local.get 5)) (v128.store (local.get 3) (local.get 6))))
     WAT
-  "64-bit addresses" => {3, <<-WAT},
+  "64-bit addresses" => {3, 0, <<-WAT},
     (module (memory i64 1) (func (param i64 i64 i64 i32) (result i32 i64)
       (i32.load (local.get 0)) (i64.load offset=0x1234567890 (local.get 1)) (i32.store offset=16 (local.get 2) (local.get 3))))
     WAT
-  "several memories" => {3, <<-WAT},
+  "several memories" => {1, 2, <<-WAT},
     (module (memory 1) (memory 1) (memory i64 0) (func (param i32 i32 i64) (result i32 i32 i32)
       (i32.load (local.get 0)) (i32.load 1 offset=4 (local.get 1)) (i32.load 2 offset=4 (local.get 2))))
     WAT
-  "shared memories" => {2, <<-WAT},
+  "shared memories" => {0, 2, <<-WAT},
     (module (memory 1 2 shared) (func (param i32 i32) (result i32 i32)
       (i32.load (local.get 0)) (i32.load offset=8 (local.get 1))))
     WAT
-  "atomics" => {4, <<-WAT},
+  "atomics" => {0, 4, <<-WAT},
     (module (memory 1 2 shared) (func (param i32 i32 i32 i32 i64) (result i32 i64 i64)
       (i32.atomic.load (local.get 0)) (i64.atomic.rmw.add offset=8 (local.get 1) (local.get 4))
       (i64.atomic.rmw.cmpxchg (local.get 2) (local.get 4) (local.get 4))
       (i64.atomic.store (local.get 3) (local.get 4))))
     WAT
-  "accesses whose check another one makes needless" => {4, <<-WAT},
+  "accesses whose check another one makes needless" => {0, 4, <<-WAT},
     (module (memory 1) (func (param i32) (result i32 i32 i32)
       (i32.load offset=12 (local.get 0)) (i32.load offset=8 (local.get 0)) (i32.load (local.get 0))
       (i32.store offset=4 (local.get 0) (i32.const 1))))
     WAT
-  "accesses whose check is needless after a call" => {2, <<-WAT},
+  "accesses whose check is needless after a call" => {0, 2, <<-WAT},
     (module (memory 1) (func (param i32) (result i32 i32)
       (i32.load offset=12 (local.get 0)) (call 1) (i32.load offset=8 (local.get 0))) (func))
     WAT
-  "tables" => {3, <<-WAT},
+  "tables" => {3, 0, <<-WAT},
     (module (table 10 funcref) (table i64 0 externref) (func (param i32 i64 externref i32 funcref) (result funcref externref)
       (table.get 0 (local.get 0)) (table.get 1 (local.get 1)) (table.set 0 (local.get 3) (local.get 4))))
     WAT
-  "arrays" => {5, <<-WAT},
+  "arrays" => {5, 0, <<-WAT},
     (module (type $a (array (mut i8))) (type $b (array (mut v128))) (type $c (array (mut i64)))
       (func (param (ref $a) (ref $b) (ref null $c) i32 i32 i32 i32 i64) (result i32 v128 i64)
       (array.get_u $a (local.get 0) (local.get 3)) (array.get $b (local.get 1) (local.get 4))
@@ -139,7 +156,8 @@ private JUMPS = {
 }
 
 private def check(architecture, source, optimize, metered = false, **options) : SpeculationCheck
-  SpeculationCheck.new(generate(architecture, module_info(source), metered: metered, optimize: optimize).code, architecture, **options)
+  mod = module_info(source)
+  SpeculationCheck.new(generate(architecture, mod, metered: metered, optimize: optimize).code, architecture, **options, mod: mod)
 end
 
 # Without guards, the same check has to fail: otherwise it would find nothing.
@@ -152,16 +170,40 @@ private def expect_guarded(check : SpeculationCheck, file = __FILE__, line = __L
   end
 end
 
+# Code that loads from an unchecked index in the first memory, of which only the low
+# half counts if *narrow*.
+private def load_from_memory(architecture, narrow : Bool, offset : Int64) : Bytes
+  if architecture.a_arch64?
+    masm = Awsm::Asm::AArch64.new
+    memory = Awsm::JIT::CodeGen::AArch64::MEMORY
+    narrow ? masm.add_narrow(16, memory, 0) : masm.add(true, 16, memory, 0)
+    masm.mov_imm(17, offset.to_u64)
+    masm.ldst_reg(1, 1, 0, 16, 17)
+  else
+    masm = Awsm::Asm::X86_64.new
+    masm.mov(!narrow, 10, 0)
+    masm.load(false, 0, Awsm::Asm::X86_64::Mem.new(Awsm::JIT::CodeGen::X86_64::MEMORY, offset.to_i32, 10))
+  end
+  masm.finish
+end
+
 describe "Speculative execution" do
   {Awsm::JIT::Architecture::AArch64, Awsm::JIT::Architecture::X86_64}.each do |architecture|
     {true, false}.each do |optimize|
       describe "of #{optimize ? "optimized" : "baseline"} #{architecture} code" do
-        ACCESSES.each do |name, (count, source)|
+        ACCESSES.each do |name, (guarded, reserved, source)|
           it "cannot leave bounds in #{name}" do
             {true, false}.each do |metered|
               check = check(architecture, source, optimize, metered)
-              expect_guarded(check)
-              check.guarded.should be >= count if Awsm::Asm::Speculation::GUARDED
+              if guarded > 0
+                expect_guarded(check)
+              else
+                check.problems.should be_empty
+              end
+              check.guarded.should be >= guarded if Awsm::Asm::Speculation::GUARDED
+              # The reservation does not depend on guards. Atomic operations may take
+              # several accesses.
+              reserved == 0 ? check.reserved.should eq(0) : check.reserved.should be >= reserved
             end
           end
         end
@@ -212,6 +254,20 @@ describe "Speculative execution" do
           check.guarded.should eq 1
         end
       end
+    end
+
+    it "needs a 32-bit index and a low offset to stay in the memory in #{architecture} code" do
+      mod = module_info("(module (memory 1))")
+      memory64 = module_info("(module (memory i64 1))")
+      # The highest offset at which a byte is still in the reserved space.
+      last = Awsm::JIT::RESERVED_OFFSETS.to_i64
+      narrow = load_from_memory(architecture, true, last)
+      whole = load_from_memory(architecture, false, 0)
+      far = load_from_memory(architecture, true, last + 1)
+      SpeculationCheck.new(narrow, architecture, mod: mod).problems.should be_empty
+      SpeculationCheck.new(narrow, architecture, mod: memory64).problems.size.should eq 1
+      SpeculationCheck.new(whole, architecture, mod: mod).problems.size.should eq 1
+      SpeculationCheck.new(far, architecture, mod: mod).problems.size.should eq 1
     end
 
     it "cannot call a function of another instance with this one in #{architecture} code" do

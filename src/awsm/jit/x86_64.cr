@@ -908,6 +908,7 @@ module Awsm::JIT
           load_instance(T1, @layout.memories + inst.aux * 8)
           masm.load(true, T1, Mem.new(T1))
         end
+        return reserved_address(base, address, inst.imm) if reserved?(inst.aux, ending)
         return present_address(base, address, inst.imm)
       end
 
@@ -933,7 +934,10 @@ module Awsm::JIT
       masm.alu(Alu::Cmp, true, size_at, T0)
       inst.aux == 0 && shared?(0) ? check_grown(size_at, out_of_bounds) : jump_if(Cond::B, out_of_bounds)
       masm.load(true, T1, Mem.new(T1)) if inst.aux != 0
-      if !GUARDED
+      if reserved?(inst.aux, ending)
+        @checked[inst.a] = Checked.new(inst.aux, ending)
+        reserved_address(base, address, inst.imm)
+      elsif !GUARDED
         remember_check(inst, ending) if inst.imm <= UInt32::MAX
         inst.imm <= Int32::MAX ? Mem.new(base, inst.imm.to_i32, address) : Mem.new(base, -size, T0)
       elsif inst.imm <= UInt32::MAX && always_present?(inst.aux, ending)
@@ -953,6 +957,14 @@ module Awsm::JIT
         guard(T0, Cond::B, T1)
         Mem.new(T0)
       end
+    end
+
+    # Where something in the reserved space of a memory is. The high half of a
+    # 32-bit *index* is zero, but it is cleared here all the same: a processor may
+    # guess that a slot still has the 64-bit value from before.
+    private def reserved_address(base : UInt32, index : UInt32, offset : UInt64) : Mem
+      masm.mov(false, T0, index)
+      Mem.new(base, offset.to_i32, T0)
     end
 
     # Where something in bounds is. *base* may be T1 and *index* T0.
