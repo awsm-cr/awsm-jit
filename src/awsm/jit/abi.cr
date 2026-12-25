@@ -184,10 +184,12 @@ module Awsm::JIT
     # `AST::WaitQueueOpcode`, see `Helper.pack_wait`.
     QueueWait
     QueueNotify
+    # Tells where an access out of bounds was: called by `Stub::Fault`.
+    Fault
 
     # Size of `Abi::Context#table`.
     def self.table_size : Int32
-      QueueNotify.value + 1
+      Fault.value + 1
     end
 
     # The immediate of `QueueWait`.
@@ -224,6 +226,9 @@ module Awsm::JIT
     Raise
     # Enters native code from the host.
     Enter
+    # Where generated code continues after an access out of bounds, see `Faults`.
+    # The table has no entry for it.
+    Fault
 
     # Index into `Abi::Context#table`.
     def table_index : Int32

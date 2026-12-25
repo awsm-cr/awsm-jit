@@ -35,7 +35,7 @@ module Awsm::JIT
     private V0  = 14_u32
     private V1  = 15_u32
     # Those that some instructions need come first, for values that can use them.
-    private INTS   = [RDX, RCX, Asm::X86_64::RBX, RSI, RDI, Asm::X86_64::R8, Asm::X86_64::R9]
+    INTS   = [RDX, RCX, Asm::X86_64::RBX, RSI, RDI, Asm::X86_64::R8, Asm::X86_64::R9]
     private FLOATS = (0_u32..9_u32).to_a
 
     @masm = Asm::X86_64.new
@@ -472,6 +472,10 @@ module Awsm::JIT
 
     private def load_quantum : Nil
       @quantum.try { |register| masm.load(true, register, context(offsetof(Abi::Context, @quantum))) }
+    end
+
+    private def saved_quantum : UInt32
+      (@quantum.try { |register| INTS.index!(register) + 1 } || 0).to_u32
     end
 
     private def emit_leave : Nil
@@ -1247,13 +1251,19 @@ module Awsm::JIT
     private def memory_address(inst : IR::Inst, address : UInt32, size : Int32) : Mem
       base = inst.aux == 0 ? MEMORY : T1
       ending = inst.imm &+ size
-      if inst.imm <= UInt32::MAX && ({{ flag?(:awsm_nobounds) }} && reserved?(inst.aux, ending) || checked?(inst.a, inst.aux, ending))
+      if inst.imm <= UInt32::MAX && checked?(inst.a, inst.aux, ending)
         if inst.aux != 0
           load_instance(T1, @layout.memories + inst.aux * 8)
           masm.load(true, T1, Mem.new(T1))
         end
         return reserved_address(inst.a, base, address, inst.imm) if reserved?(inst.aux, ending)
         return present_address(base, address, inst.imm)
+      end
+      if faults?(inst, ending)
+        record_access(inst, ending)
+        target = reserved_address(inst.a, base, address, inst.imm)
+        masm.movzx(8, T1, Mem.new(target.base, target.disp + size - 1, target.index)) if torn?(inst, size, 8)
+        return target
       end
 
       out_of_bounds = trap_label(TrapCode::MemoryOutOfBounds)

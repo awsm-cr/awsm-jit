@@ -164,6 +164,11 @@ module Awsm::JIT
         end
       end
 
+      # Whether this is an atomic access to linear memory.
+      def atomic? : Bool
+        atomic_load? || atomic_store? || atomic_modify?
+      end
+
       # Whether `a` is an address in memory `aux`.
       def memory_access? : Bool
         case self

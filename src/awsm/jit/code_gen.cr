@@ -1,6 +1,7 @@
 require "awsm-asm"
 require "./abi"
 require "./allocation"
+require "./faults"
 require "./lowering"
 
 module Awsm::JIT
@@ -37,8 +38,14 @@ module Awsm::JIT
     getter sites : Array(Site)
     # Innermost first.
     getter handlers : Array(Handler)
+    # Accesses that the processor checks, by the offset where they begin. What
+    # faults belongs to the last one before it.
+    getter accesses : Array(Site)
+    # Which of the registers that `Stub::Fault` saves has the quantum, counted from
+    # one, or zero if none does.
+    getter quantum : UInt32
 
-    def initialize(@index, @code, @sites, @handlers)
+    def initialize(@index, @code, @sites, @handlers, @accesses = [] of Site, @quantum = 0_u32)
     end
   end
 
@@ -103,6 +110,7 @@ module Awsm::JIT
       # What is known to be in bounds, by the register with the address.
       @checked = {} of Int32 => Checked
       @sites = [] of CompiledFunction::Site
+      @accesses = [] of CompiledFunction::Site
       @deferred = [] of ->
       @traps = {} of {UInt32, UInt32} => Asm::Label
       @labels = Array(Asm::Label).new(@function.label_count) { masm.label }
@@ -203,6 +211,11 @@ module Awsm::JIT
     private def store_quantum : Nil
     end
 
+    private def saved_quantum : UInt32
+      0_u32
+    end
+
+    # :ditto:
     private def load_quantum : Nil
     end
 
@@ -233,7 +246,7 @@ module Awsm::JIT
       handlers = @function.handlers.map do |handler|
         CompiledFunction::Handler.new(handler.from, handler.to, masm.offset_of(@labels[handler.label]).to_u32)
       end
-      CompiledFunction.new(@function.index, code, @sites, handlers)
+      CompiledFunction.new(@function.index, code, @sites, handlers, @accesses, saved_quantum)
     end
 
     private def load_initial_locals : Nil
@@ -345,6 +358,25 @@ module Awsm::JIT
     # its reserved address space, so that only the check itself is needed.
     private def reserved?(memory : Int32, ending : UInt64) : Bool
       narrow?(memory) && ending <= RESERVED_OFFSETS
+    end
+
+    # Whether the processor checks the bounds of *inst*, which ends *ending* bytes
+    # after its address. See `Faults`.
+    private def faults?(inst : IR::Inst, ending : UInt64) : Bool
+      Faults::ENABLED && inst.aux == 0 && inst.imm <= UInt32::MAX && reserved?(0, ending) && !inst.op.atomic?
+    end
+
+    # Notes that the code from here on is an access of *inst* that may fault. If it
+    # does not, *ending* bytes from the address are in bounds.
+    private def record_access(inst : IR::Inst, ending : UInt64) : Nil
+      @accesses << CompiledFunction::Site.new(masm.offset.to_u32, inst.position)
+      @checked[inst.a] = Checked.new(inst.aux, ending)
+    end
+
+    # Whether *inst* writes to memory, more than *whole* bytes at once. If a part of
+    # these is out of bounds, a processor may write the others before it faults.
+    private def torn?(inst : IR::Inst, size : Int32, whole : Int32) : Bool
+      size > whole && (inst.op.store? || inst.op.store_lane?)
     end
 
     # Whether a memory always has at least *size* bytes.

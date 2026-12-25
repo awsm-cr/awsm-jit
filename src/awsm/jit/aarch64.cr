@@ -773,9 +773,23 @@ module Awsm::JIT
         base = limit = T1
       end
       ending = inst.imm &+ size
-      if inst.imm <= UInt32::MAX && ({{ flag?(:awsm_nobounds) }} && reserved?(inst.aux, ending) || checked?(inst.a, inst.aux, ending))
+      if inst.imm <= UInt32::MAX && checked?(inst.a, inst.aux, ending)
         masm.ldr(T1, T1) if inst.aux != 0
         return present_address(base, address, inst.imm, size, narrow?(inst.aux))
+      end
+      if faults?(inst, ending)
+        if !torn?(inst, size, 1)
+          record_access(inst, ending)
+          return present_address(base, address, inst.imm, size, true)
+        elsif ending <= 4096
+          record_access(inst, ending)
+          masm.add_narrow(T0, base, address)
+          # The last byte tells about all.
+          masm.ldst(0, 1_u32, ZR, T0, ending.to_i64 - 1)
+          return Address.new(T0, nil, inst.imm.to_i64) if direct_offset?(inst.imm, size)
+          masm.add_imm(true, T0, T0, inst.imm)
+          return Address.new(T0, nil, 0_i64)
+        end
       end
 
       out_of_bounds = trap_label(TrapCode::MemoryOutOfBounds)

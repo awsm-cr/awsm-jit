@@ -92,6 +92,7 @@ module Awsm::JIT
       @baseline = Array.new(count) { Atomic(UInt64).new(0_u64) }
       @lazy = 0_u64
       @lazy_offsets = [] of Int32
+      Faults.install(Stubs.address(Stub::Fault))
       place_lazy_entries
     end
 
@@ -197,6 +198,18 @@ module Awsm::JIT
         handler = @function.handlers.find { |candidate| candidate.from <= position < candidate.to }
         Pointer(Void).new(@start + handler.offset) if handler
       end
+    end
+
+    # Finds the access that faulted at *address*, which must be in the code of a
+    # module. Returns its position, and where `Stub::Fault` saved the quantum.
+    def self.find_access(address : UInt64) : {UInt32, UInt32}
+      header = Pointer(UInt64).new(address & ~(Asm::ExecutableRegion::SIZE - 1)).value
+      placed = Pointer(Void).new(header).as(Region).before?(address) || raise "BUG: fault outside of a function"
+      offset = address - placed.start
+      accesses = placed.function.accesses
+      following = accesses.bsearch_index { |access| access.offset > offset } || accesses.size
+      raise "BUG: fault outside of an access" if following == 0
+      {accesses[following - 1].position, placed.function.quantum}
     end
 
     # Finds the function that contains *address*, which must be in generated

@@ -208,6 +208,16 @@ module Awsm::JIT
         masm.ldp_post(FP, LR, SP, SAVED)
         ret
 
+        # The address of the access is in T1.
+        bind_stub Fault
+        masm.stp_pre(T1, T1, SP, -16)
+        masm.mov(true, 1, T1)
+        call_helper(Helper::Fault)
+        masm.ldp_post(15, T0, SP, 16)
+        masm.mov(true, T1, 0)
+        masm.mov_imm(T0, TrapCode::MemoryOutOfBounds.value.to_u64)
+        masm.b(unwind)
+
         Code.new(masm.finish, @offsets)
       end
 
@@ -449,6 +459,20 @@ module Awsm::JIT
         SAVED.reverse_each { |register| masm.pop(register) }
         masm.pop(RBP)
         ret
+
+        # The address of the access is in T1. Any other register may have the
+        # quantum.
+        bind_stub Fault
+        CodeGen::X86_64::INTS.reverse_each { |register| masm.push(register) }
+        masm.push(T1)
+        masm.mov(true, RSI, T1)
+        masm.mov(true, RDX, RSP)
+        call_helper(Helper::Fault)
+        masm.mov(true, T1, RAX)
+        masm.pop(RAX)
+        masm.alu_imm(Alu::Add, true, RSP, CodeGen::X86_64::INTS.size * 8)
+        masm.mov_imm(T0, TrapCode::MemoryOutOfBounds.value.to_u64)
+        masm.jmp(unwind)
 
         Code.new(masm.finish, @offsets)
       end
