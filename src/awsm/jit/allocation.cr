@@ -102,7 +102,10 @@ module Awsm::JIT
     private class Block
       getter first : Int32
       property last = 0
+      # Blocks that may run next, including `handlers`.
       getter successors = [] of Int32
+      # Exception handlers that any instruction of the block may go to.
+      getter handlers = [] of Int32
 
       def initialize(@first)
       end
@@ -198,6 +201,7 @@ module Awsm::JIT
           next if label == previous || label < 0
           previous = label
           block.successors << label_blocks[label]
+          block.handlers << label_blocks[label]
         end
       end
       blocks
@@ -257,18 +261,27 @@ module Awsm::JIT
 
     private def propagate(blocks, live_in, defined) : Nil
       predecessors = Array.new(blocks.size) { [] of Int32 }
-      blocks.each_with_index { |block, b| block.successors.each { |s| predecessors[s] << b } }
+      throwers = Array.new(blocks.size) { [] of Int32 }
+      nothing = BitSet.new(@global.size)
+      blocks.each_with_index do |block, b|
+        block.successors.each { |s| predecessors[s] << b }
+        block.handlers.each { |handler| throwers[handler] << b }
+      end
       pending = (0...blocks.size).to_a
       queued = Array.new(blocks.size, true)
       while b = pending.pop?
         queued[b] = false
-        predecessors[b].each do |p|
-          next unless live_in[p].merge(live_in[b], except: defined[p])
-          next if queued[p]
-          queued[p] = true
-          pending << p
-        end
+        predecessors[b].each { |p| enqueue(p, pending, queued) if live_in[p].merge(live_in[b], except: defined[p]) }
+        # An exception may be thrown before the block defines anything, so what
+        # the handler reads has to be there from the start.
+        throwers[b].each { |p| enqueue(p, pending, queued) if live_in[p].merge(live_in[b], except: nothing) }
       end
+    end
+
+    private def enqueue(block : Int32, pending : Array(Int32), queued : Array(Bool)) : Nil
+      return if queued[block]
+      queued[block] = true
+      pending << block
     end
 
     # Weight of each instruction: eight times more for every enclosing loop.
