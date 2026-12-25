@@ -22,6 +22,26 @@ module Awsm::JIT
       @words[n >> 6] &= ~(1_u64 << (n & 63))
     end
 
+    # Adds all numbers from *first* to *last*.
+    def add(first : Int32, last : Int32) : Nil
+      each_mask(first, last) { |i, mask| @words[i] |= mask }
+    end
+
+    # Whether it has a number from *first* to *last*.
+    def any?(first : Int32, last : Int32) : Bool
+      each_mask(first, last) { |i, mask| return true if @words[i] & mask != 0 }
+      false
+    end
+
+    private def each_mask(first : Int32, last : Int32, & : Int32, UInt64 ->) : Nil
+      (first >> 6).upto(last >> 6) do |i|
+        mask = UInt64::MAX
+        mask &= UInt64::MAX << (first & 63) if i == first >> 6
+        mask &= UInt64::MAX >> (63 - (last & 63)) if i == last >> 6
+        yield i, mask
+      end
+    end
+
     def each(& : Int32 ->) : Nil
       @words.each_with_index do |word, i|
         while word != 0
@@ -62,22 +82,30 @@ module Awsm::JIT
   end
 
   # :nodoc:
-  # Assigns machine registers to the values of a function by linear scan.
+  # Assigns machine registers to the values of a function.
   #
-  # A value keeps one location for its whole life: a register, or its slot. A
-  # value that lives across a call is written to its slot before and read back
-  # after, so it only gets a register if its uses outweigh that.
+  # A value keeps one location for its whole life: a register, or its slot. Those
+  # that are used most for the time they take up a register choose first, and
+  # several can share one if they are never needed at the same time. A value that
+  # lives across a call is written to its slot before and read back after, so it
+  # only gets a register if its uses outweigh that.
   class Allocation
-    # Where a value is live. Instruction *i* reads at `2 * i` and writes at
-    # `2 * i + 1`.
-    struct Interval
-      property first = Int32::MAX
-      property last = -1
+    # A time during which a value is needed, both ends included. Instruction *i*
+    # reads at `2 * i + 2` and writes at `2 * i + 3`; before that, parameters
+    # and locals get their first value at 1.
+    private record Segment, first : Int32, last : Int32, following : Int32
+
+    # How much a value is used, for how long it is needed, and what it costs to
+    # save and restore it.
+    private struct Demand
+      # The earliest of its segments, or -1.
+      property segment = -1
+      property length = 0_i64
       property weight = 0_i64
 
-      def include(at : Int32) : Nil
-        @first = at if at < @first
-        @last = at if at > @last
+      # What a register saves in relation to how long it is taken.
+      def density : Float64
+        @weight / @length
       end
     end
 
@@ -126,46 +154,16 @@ module Awsm::JIT
                       & : IR::Inst -> {Constraint, UInt32}) : Allocation
       allocation = new(function)
       constraints = Array(Constraint).new(function.insts.size)
-      taken = Taken.new(function.insts.size)
+      taken = [] of {Int32, UInt32}
       function.insts.each_with_index do |inst, i|
         constraint, registers = yield inst
         constraints << constraint
-        taken.add(i, registers)
+        taken << {i, registers} if registers != 0
       end
       allocation.allocate(int_registers, float_registers, constraints, taken, tied)
       allocation
     rescue TooComplex
       slots_only(function)
-    end
-
-    # Machine registers that some instructions use for themselves, and when.
-    private class Taken
-      # For each such register, how many instructions before each one use it.
-      @counts = {} of UInt32 => Array(Int32)
-
-      def initialize(@size : Int32)
-      end
-
-      # Notes that instruction *i*, which comes after those before, uses *registers*.
-      def add(i : Int32, registers : UInt32) : Nil
-        while registers != 0
-          register = registers.trailing_zeros_count.to_u32
-          registers &= registers &- 1
-          uses = @counts[register] ||= [0]
-          while uses.size <= i
-            uses << uses.last
-          end
-          uses << uses.last + 1
-        end
-      end
-
-      # Whether an instruction that reads or writes during *interval* uses *register*.
-      def include?(register : UInt32, interval : Interval) : Bool
-        return false unless uses = @counts[register]?
-        from = Math.max(interval.first, 0) // 2
-        to = interval.last // 2 + 1
-        (uses[to]? || uses.last) > (uses[from]? || uses.last)
-      end
     end
 
     private class Block
@@ -180,7 +178,8 @@ module Awsm::JIT
       end
     end
 
-    @intervals : Array(Interval)
+    @demands : Array(Demand)
+    @segments = [] of Segment
     # Reused for what is live at the end of a block with several successors.
     @after = BitSet.new(0)
     # Steps left.
@@ -190,7 +189,7 @@ module Awsm::JIT
 
     protected def initialize(@function : IR::Function)
       @assigned = Array.new(@function.registers.size, -1)
-      @intervals = Array.new(@function.registers.size) { Interval.new }
+      @demands = Array.new(@function.registers.size) { Demand.new }
       @initial_locals = BitSet.new(@function.local_count)
       @function.local_count.times { |local| @initial_locals.add(local) }
       # Position of each value among those live between blocks.
@@ -209,7 +208,7 @@ module Awsm::JIT
       @uncounted %= STEPS_PER_WORK
     end
 
-    protected def allocate(int_registers, float_registers, constraints : Array(Constraint), taken : Taken, tied : Bool) : Nil
+    protected def allocate(int_registers, float_registers, constraints : Array(Constraint), taken : Array({Int32, UInt32}), tied : Bool) : Nil
       # The passes below take a constant number of looks at every instruction.
       @work.try(&.spend(2_i64 * @function.insts.size))
       blocks = find_blocks
@@ -220,15 +219,13 @@ module Awsm::JIT
       weights.each_with_index do |weight, i|
         calls[i + 1] = calls[i] + (constraints[i].clobbers? ? 2 * weight : 0_i64)
       end
-      build_intervals(blocks, live_in, weights, constraints)
+      find_segments(blocks, live_in, weights, constraints, calls)
       hints = move_hints
       add_operand_hints(hints) if tied
-      scan(int_registers, float_registers, calls, hints, taken)
+      assign(int_registers, float_registers, hints, taken)
       find_values_across(blocks, live_in, constraints)
     end
 
-    # Intervals may include times when a value is not needed and its slot is
-    # used for something else, so they cannot tell what to save.
     private def find_values_across(blocks, live_in, constraints) : Nil
       insts = @function.insts
       live = [] of Int32
@@ -420,20 +417,59 @@ module Awsm::JIT
       end
     end
 
-    private def build_intervals(blocks, live_in, weights, constraints) : Nil
+    # Finds out when each value is needed, from the last instruction to the first.
+    private def find_segments(blocks, live_in, weights, constraints, calls) : Nil
       insts = @function.insts
-      @function.local_count.times { |i| lengthen(i, -1) if @initial_locals.includes?(i) }
-      blocks.each_with_index do |block, b|
-        spend_steps(live_in[b].words)
-        live_in[b].each { |n| lengthen(@global[n], 2 * block.first) }
-        each_live_after(block, live_in) { |n| lengthen(@global[n], 2 * block.last + 1) }
-        (block.first..block.last).each do |i|
+      # Until when each value is needed, or -1.
+      ends = Array.new(@function.registers.size, -1)
+      (blocks.size - 1).downto(0) do |b|
+        block = blocks[b]
+        each_live_after(block, live_in) { |n| ends[@global[n]] = 2 * block.last + 3 }
+        block.last.downto(block.first) do |i|
           inst = insts[i]
-          read = constraints[i].early_result? ? 2 * i + 1 : 2 * i
-          inst.each_use { |register| lengthen(register, read, weights[i]) }
-          lengthen(inst.dst, 2 * i + 1, weights[i]) if inst.dst >= 0
+          dst = inst.dst
+          if dst >= 0
+            at = 2 * i + 3
+            add_segment(dst, at, ends[dst] < 0 ? at : ends[dst], calls)
+            ends[dst] = -1
+            add_weight(dst, weights[i])
+          end
+          read = constraints[i].early_result? ? 2 * i + 3 : 2 * i + 2
+          inst.each_use do |register|
+            ends[register] = read if ends[register] < 0
+            add_weight(register, weights[i])
+          end
+        end
+        spend_steps(live_in[b].words)
+        live_in[b].each do |n|
+          register = @global[n]
+          add_segment(register, 2 * block.first + 2, ends[register], calls) if ends[register] >= 0
+          ends[register] = -1
         end
       end
+      @function.local_count.times { |i| add_segment(i, 1, 1, calls) if @initial_locals.includes?(i) }
+    end
+
+    private def add_weight(register : Int32, weight : Int64) : Nil
+      demand = @demands.unsafe_fetch(register)
+      demand.weight += weight
+      @demands.unsafe_put(register, demand)
+    end
+
+    private def add_segment(register : Int32, first : Int32, last : Int32, calls) : Nil
+      demand = @demands.unsafe_fetch(register)
+      demand.length += last - first + 1
+      # Of the calls that it lives across, those until `last` minus those before `first`.
+      from, to = (first - 1) // 2, (last - 1) // 2
+      demand.weight -= calls[to] - calls[from] if to > from
+      following = demand.segment
+      if following >= 0 && @segments[following].first == last + 1
+        @segments[following] = @segments[following].copy_with(first: first)
+      else
+        demand.segment = @segments.size
+        @segments << Segment.new(first, last, following)
+      end
+      @demands.unsafe_put(register, demand)
     end
 
     # Yields the positions in `@global` of what is live when *block* ends, each once.
@@ -451,13 +487,6 @@ module Awsm::JIT
         yield n
       end
       spend_steps(count)
-    end
-
-    private def lengthen(register : Int32, at : Int32, weight : Int64 = 0_i64) : Nil
-      interval = @intervals.unsafe_fetch(register)
-      interval.include(at)
-      interval.weight += weight
-      @intervals.unsafe_put(register, interval)
     end
 
     # Pairs of values that would like the same register, to elide moves.
@@ -481,48 +510,50 @@ module Awsm::JIT
       end
     end
 
-    private def scan(int_registers, float_registers, calls, hints, taken : Taken) : Nil
-      free = {int_registers.reverse, float_registers.reverse}
-      active = {[] of Int32, [] of Int32}
-      candidates = (0...@function.registers.size).select do |register|
-        interval = @intervals[register]
-        next false if interval.last < 0 || @pinned.includes?(register)
-        from = Math.max(interval.first, 0) // 2
-        interval.weight > calls[interval.last // 2] - calls[Math.min(from + 1, interval.last // 2)]
+    private def assign(int_registers, float_registers, hints, taken) : Nil
+      size = 2 * @function.insts.size + 4
+      busy = {int_registers, float_registers}.map { |registers| registers.map { BitSet.new(size) } }
+      spend_steps((int_registers.size.to_i64 + float_registers.size) * (size // 64))
+      taken.each do |i, registers|
+        int_registers.each_with_index do |machine, n|
+          next if registers.bit(machine) == 0
+          busy[0][n].add(2 * i + 2)
+          busy[0][n].add(2 * i + 3)
+        end
       end
-      candidates.sort_by! { |register| @intervals[register].first }
+
+      candidates = (0...@function.registers.size).select do |register|
+        @demands[register].weight > 0 && @demands[register].segment >= 0 && !@pinned.includes?(register)
+      end
+      candidates.sort_by! { |register| {-@demands[register].density, register} }
       candidates.each do |register|
-        interval = @intervals[register]
         pool = @function.registers[register].reg_class.fp? ? 1 : 0
-        active[pool].reject! do |other|
-          next false if @intervals[other].last >= interval.first
-          free[pool] << @assigned[other].to_u32
-          true
-        end
-        usable = ->(machine : UInt32) { pool == 1 || !taken.include?(machine, interval) }
-        unless assign(register, free[pool], hints[register], usable)
-          weakest = nil
-          active[pool].each do |other|
-            next if weakest && @intervals[other].weight >= @intervals[weakest].weight
-            weakest = other if usable.call(@assigned[other].to_u32)
-          end
-          next if weakest.nil? || @intervals[weakest].weight >= interval.weight
-          @assigned[register] = @assigned[weakest]
-          @assigned[weakest] = -1
-          active[pool].delete(weakest)
-        end
-        active[pool] << register
+        machines = pool == 1 ? float_registers : int_registers
+        hint = hints[register]
+        wanted = hint >= 0 && @assigned[hint] >= 0 ? machines.index(@assigned[hint].to_u32) : nil
+        wanted = nil if wanted && !free?(busy[pool][wanted], register)
+        wanted ||= busy[pool].index { |times| free?(times, register) }
+        next unless wanted
+        @assigned[register] = machines[wanted].to_i32
+        each_segment(register) { |segment| busy[pool][wanted].add(segment.first, segment.last) }
       end
     end
 
-    # Gives *register* one of the *free* machine registers that are *usable*, if
-    # there is one.
-    private def assign(register, free, hint, usable) : Bool
-      wanted = hint >= 0 && @assigned[hint] >= 0 ? free.index(@assigned[hint].to_u32) : nil
-      wanted = nil if wanted && !usable.call(free[wanted])
-      return false unless wanted ||= free.rindex { |machine| usable.call(machine) }
-      @assigned[register] = free.delete_at(wanted).to_i32
+    private def free?(times : BitSet, register : Int32) : Bool
+      each_segment(register) do |segment|
+        spend_steps(1 + (segment.last - segment.first) // 64)
+        return false if times.any?(segment.first, segment.last)
+      end
       true
+    end
+
+    private def each_segment(register : Int32, & : Segment ->) : Nil
+      at = @demands[register].segment
+      while at >= 0
+        segment = @segments[at]
+        yield segment
+        at = segment.following
+      end
     end
   end
 end

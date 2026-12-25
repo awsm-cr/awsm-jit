@@ -350,7 +350,7 @@ class X86Decoder
     when 0x0b then MachineInstruction.new(:barrier)
     when 0x40..0x4f
       modrm
-      MachineInstruction.new(:select, @reg, [@rm.not_nil!, @reg], condition: (opcode & 15).to_i32)
+      MachineInstruction.new(:select, @reg, [@rm || -1, @reg], condition: (opcode & 15).to_i32)
     when 0x80..0x8f             then @distance = immediate(4); MachineInstruction.new(:branch, condition: (opcode & 15).to_i32)
     when 0x90..0x9f             then modrm; MachineInstruction.new(:compute, @rm || -1)
     when 0xa3, 0xab, 0xb3, 0xbb then modrm; compute(@rm || -1, [@rm || -1])
