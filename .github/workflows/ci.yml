@@ -34,6 +34,8 @@ jobs:
           crystal: latest
       - run: shards install
       - run: crystal spec${{ matrix.flags }}
+      # Finds that guards are missing where they are left out.
+      - run: crystal spec spec/speculation_spec.cr -Dawsm_no_speculation_guards
 
   format:
     name: Format check

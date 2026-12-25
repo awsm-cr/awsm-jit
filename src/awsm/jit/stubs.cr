@@ -60,6 +60,18 @@ module Awsm::JIT
       private getter masm = Asm::AArch64.new
       @offsets = [] of Int32
 
+      # Like all code, nothing runs past a return or jump here, not even while a
+      # processor guesses.
+      private def ret : Nil
+        masm.ret
+        masm.speculation_barrier if Asm::Speculation::GUARDED
+      end
+
+      private def jump(target : UInt32) : Nil
+        masm.br(target)
+        masm.speculation_barrier if Asm::Speculation::GUARDED
+      end
+
       def generate : Code
         returned = masm.label
         raise_pending = masm.label
@@ -75,7 +87,7 @@ module Awsm::JIT
         masm.ldr(INSTANCE, SP, 16)
         masm.ldp_post(FP, LR, SP, 32)
         load_memory
-        masm.ret
+        ret
 
         bind_stub TailCallOther
         other, adapted = masm.label, masm.label
@@ -85,7 +97,7 @@ module Awsm::JIT
         masm.b_cond(Asm::AArch64::Cond::NE, other)
         masm.csel(true, T0, T0, Asm::AArch64::ZR, Asm::AArch64::Cond::EQ) if Asm::Speculation::GUARDED
         masm.ldr(T1, T0, offsetof(Abi::Function, @code).to_i64)
-        masm.br(T1)
+        jump(T1)
         masm.bind(other)
         # Returning restores the caller's instance. If this frame was itself
         # tail called from another instance, that is arranged already.
@@ -96,7 +108,7 @@ module Awsm::JIT
         masm.mov(true, LR, 15)
         masm.bind(adapted)
         switch_instance
-        masm.br(T1)
+        jump(T1)
 
         bind_stub HostEntry
         enter_stub
@@ -107,7 +119,7 @@ module Awsm::JIT
         load_context(QUANTUM, offsetof(Abi::Context, @quantum))
         masm.cbnz(false, 0, raise_pending)
         leave_stub
-        masm.ret
+        ret
 
         bind_stub LazyEntry
         enter_stub
@@ -117,7 +129,7 @@ module Awsm::JIT
         masm.cbz(true, 0, raise_pending)
         masm.mov(true, T1, 0)
         leave_stub
-        masm.br(T1)
+        jump(T1)
 
         bind_stub Yield
         enter_stub
@@ -128,7 +140,7 @@ module Awsm::JIT
         load_memory
         masm.cbnz(false, 0, raise_pending)
         leave_stub
-        masm.ret
+        ret
 
         bind_stub GrowStack
         enter_stub
@@ -136,7 +148,7 @@ module Awsm::JIT
         call_helper(Helper::GrowStack)
         masm.cbnz(false, 0, raise_pending)
         leave_stub
-        masm.ret
+        ret
 
         bind_stub Optimize
         enter_stub
@@ -144,7 +156,7 @@ module Awsm::JIT
         masm.mov(true, 2, T1)
         call_helper(Helper::Optimize)
         leave_stub
-        masm.ret
+        ret
 
         masm.bind(raise_pending)
         masm.mov_imm(T0, TrapCode::Pending.value.to_u64)
@@ -167,7 +179,7 @@ module Awsm::JIT
         load_context(T1, offsetof(Abi::Context, @resume_code))
         masm.mov_sp(SP, T0)
         masm.mov_sp(FP, SP)
-        masm.br(T1)
+        jump(T1)
         masm.bind(abandon)
         load_context(T0, offsetof(Abi::Context, @entry_sp))
         masm.mov_sp(SP, T0)
@@ -194,7 +206,7 @@ module Awsm::JIT
         masm.bind(leave)
         each_saved { |a, b, offset, fp| fp ? masm.ldp_d(a, b, SP, offset) : masm.ldp(a, b, SP, offset) }
         masm.ldp_post(FP, LR, SP, SAVED)
-        masm.ret
+        ret
 
         Code.new(masm.finish, @offsets)
       end
@@ -208,7 +220,7 @@ module Awsm::JIT
         end
         masm.bind(common)
         load_table(T0, Stub::LazyEntry.table_index)
-        masm.br(T0)
+        jump(T0)
         Code.new(masm.finish, @offsets)
       end
 
@@ -300,6 +312,16 @@ module Awsm::JIT
       private getter masm = Asm::X86_64.new
       @offsets = [] of Int32
 
+      private def ret : Nil
+        masm.ret
+        masm.int3 if Asm::Speculation::GUARDED
+      end
+
+      private def jump(target : Asm::X86_64::Operand) : Nil
+        masm.jmp_indirect(target)
+        masm.int3 if Asm::Speculation::GUARDED
+      end
+
       def generate : Code
         returned = masm.label
         raise_pending = masm.label
@@ -314,7 +336,7 @@ module Awsm::JIT
         masm.load(true, INSTANCE, Mem.new(RBP, -8))
         enter_memory
         leave_stub
-        masm.ret
+        ret
 
         bind_stub TailCallOther
         other, adapted = masm.label, masm.label
@@ -324,7 +346,7 @@ module Awsm::JIT
           masm.mov_imm_keep_flags(T1, 0_u64)
           masm.cmov(Cond::NE, true, T0, T1)
         end
-        masm.jmp_indirect(Mem.new(T0, offsetof(Abi::Function, @code)))
+        jump(Mem.new(T0, offsetof(Abi::Function, @code)))
         masm.bind(other)
         # Returning restores the caller's instance. If this frame was itself
         # tail called from another instance, that is arranged already.
@@ -335,7 +357,7 @@ module Awsm::JIT
         masm.push(T1)
         masm.bind(adapted)
         switch_instance
-        masm.jmp_indirect(Mem.new(T0, offsetof(Abi::Function, @code)))
+        jump(Mem.new(T0, offsetof(Abi::Function, @code)))
 
         bind_stub HostEntry
         enter_stub
@@ -345,7 +367,7 @@ module Awsm::JIT
         masm.test(false, RAX, RAX)
         masm.jcc(Cond::NE, raise_pending)
         leave_stub
-        masm.ret
+        ret
 
         bind_stub LazyEntry
         enter_stub
@@ -355,7 +377,7 @@ module Awsm::JIT
         masm.test(true, RAX, RAX)
         masm.jcc(Cond::E, raise_pending)
         leave_stub
-        masm.jmp_indirect(RAX)
+        jump(RAX)
 
         bind_stub Yield
         enter_stub
@@ -365,7 +387,7 @@ module Awsm::JIT
         masm.jcc(Cond::NE, raise_pending)
         enter_memory
         leave_stub
-        masm.ret
+        ret
 
         bind_stub GrowStack
         enter_stub
@@ -374,7 +396,7 @@ module Awsm::JIT
         masm.test(false, RAX, RAX)
         masm.jcc(Cond::NE, raise_pending)
         leave_stub
-        masm.ret
+        ret
 
         bind_stub Optimize
         enter_stub
@@ -382,7 +404,7 @@ module Awsm::JIT
         masm.mov(true, RDX, T1)
         call_helper(Helper::Optimize)
         leave_stub
-        masm.ret
+        ret
 
         masm.bind(raise_pending)
         masm.mov_imm(T0, TrapCode::Pending.value.to_u64)
@@ -402,7 +424,7 @@ module Awsm::JIT
         masm.jcc(Cond::E, abandon)
         masm.load(true, RSP, context(offsetof(Abi::Context, @resume_frame)))
         masm.mov(true, RBP, RSP)
-        masm.jmp_indirect(context(offsetof(Abi::Context, @resume_code)))
+        jump(context(offsetof(Abi::Context, @resume_code)))
         masm.bind(abandon)
         masm.load(true, RSP, context(offsetof(Abi::Context, @entry_sp)))
         masm.mov_imm(RAX, 1_u64)
@@ -426,7 +448,7 @@ module Awsm::JIT
         masm.alu_imm(Alu::Add, true, RSP, 8)
         SAVED.reverse_each { |register| masm.pop(register) }
         masm.pop(RBP)
-        masm.ret
+        ret
 
         Code.new(masm.finish, @offsets)
       end
@@ -440,7 +462,7 @@ module Awsm::JIT
         end
         masm.bind(common)
         masm.load(true, T0, context(offsetof(Abi::Context, @table)))
-        masm.jmp_indirect(Mem.new(T0, Stub::LazyEntry.table_index * 8))
+        jump(Mem.new(T0, Stub::LazyEntry.table_index * 8))
         Code.new(masm.finish, @offsets)
       end
 
