@@ -90,7 +90,7 @@ module Awsm::JIT
       @work.try(&.spend(WORK))
       @registers = @function.registers
       @allocation = if @optimize
-                      Allocation.allocate(@function, int_registers, float_registers) { |inst| constraint(inst) }
+                      Allocation.allocate(@function, int_registers, float_registers, tied?) { |inst| {constraint(inst), taken_registers(inst)} }
                     else
                       Allocation.slots_only(@function)
                     end
@@ -113,6 +113,18 @@ module Awsm::JIT
     # Machine registers that values can be assigned to.
     private abstract def int_registers : Array(UInt32)
     private abstract def float_registers : Array(UInt32)
+
+    # Machine registers that code for *inst* uses for itself although values may be
+    # assigned to them, as a set of bits.
+    private def taken_registers(inst : IR::Inst) : UInt32
+      0_u32
+    end
+
+    # Whether most instructions overwrite their first operand.
+    private def tied? : Bool
+      false
+    end
+
     # Registers for operands that live in slots: at least three of each.
     private abstract def int_scratch(n : Int32) : UInt32
     private abstract def float_scratch(n : Int32) : UInt32

@@ -119,14 +119,53 @@ module Awsm::JIT
       new(function)
     end
 
-    def self.allocate(function : IR::Function, int_registers : Array(UInt32), float_registers : Array(UInt32),
-                      & : IR::Inst -> Constraint) : Allocation
+    # Yields each instruction for its constraint, and the machine registers for
+    # integers that it uses for itself, as a set of bits. With *tied*, results
+    # prefer the register of the first operand.
+    def self.allocate(function : IR::Function, int_registers : Array(UInt32), float_registers : Array(UInt32), tied : Bool,
+                      & : IR::Inst -> {Constraint, UInt32}) : Allocation
       allocation = new(function)
-      constraints = function.insts.map { |inst| yield inst }
-      allocation.allocate(int_registers, float_registers, constraints)
+      constraints = Array(Constraint).new(function.insts.size)
+      taken = Taken.new(function.insts.size)
+      function.insts.each_with_index do |inst, i|
+        constraint, registers = yield inst
+        constraints << constraint
+        taken.add(i, registers)
+      end
+      allocation.allocate(int_registers, float_registers, constraints, taken, tied)
       allocation
     rescue TooComplex
       slots_only(function)
+    end
+
+    # Machine registers that some instructions use for themselves, and when.
+    private class Taken
+      # For each such register, how many instructions before each one use it.
+      @counts = {} of UInt32 => Array(Int32)
+
+      def initialize(@size : Int32)
+      end
+
+      # Notes that instruction *i*, which comes after those before, uses *registers*.
+      def add(i : Int32, registers : UInt32) : Nil
+        while registers != 0
+          register = registers.trailing_zeros_count.to_u32
+          registers &= registers &- 1
+          uses = @counts[register] ||= [0]
+          while uses.size <= i
+            uses << uses.last
+          end
+          uses << uses.last + 1
+        end
+      end
+
+      # Whether an instruction that reads or writes during *interval* uses *register*.
+      def include?(register : UInt32, interval : Interval) : Bool
+        return false unless uses = @counts[register]?
+        from = Math.max(interval.first, 0) // 2
+        to = interval.last // 2 + 1
+        (uses[to]? || uses.last) > (uses[from]? || uses.last)
+      end
     end
 
     private class Block
@@ -170,7 +209,7 @@ module Awsm::JIT
       @uncounted %= STEPS_PER_WORK
     end
 
-    protected def allocate(int_registers, float_registers, constraints : Array(Constraint)) : Nil
+    protected def allocate(int_registers, float_registers, constraints : Array(Constraint), taken : Taken, tied : Bool) : Nil
       # The passes below take a constant number of looks at every instruction.
       @work.try(&.spend(2_i64 * @function.insts.size))
       blocks = find_blocks
@@ -183,7 +222,8 @@ module Awsm::JIT
       end
       build_intervals(blocks, live_in, weights, constraints)
       hints = move_hints
-      scan(int_registers, float_registers, calls, hints)
+      add_operand_hints(hints) if tied
+      scan(int_registers, float_registers, calls, hints, taken)
       find_values_across(blocks, live_in, constraints)
     end
 
@@ -431,7 +471,17 @@ module Awsm::JIT
       hints
     end
 
-    private def scan(int_registers, float_registers, calls, hints) : Nil
+    # On processors whose instructions overwrite an operand, a result that shares
+    # its register needs no move.
+    private def add_operand_hints(hints : Array(Int32)) : Nil
+      @function.insts.each do |inst|
+        next unless inst.op.numeric? || inst.op.select?
+        operand = inst.op.select? ? inst.b : inst.a
+        hints[inst.dst] = operand if hints[inst.dst] < 0 && operand >= 0
+      end
+    end
+
+    private def scan(int_registers, float_registers, calls, hints, taken : Taken) : Nil
       free = {int_registers.reverse, float_registers.reverse}
       active = {[] of Int32, [] of Int32}
       candidates = (0...@function.registers.size).select do |register|
@@ -449,11 +499,14 @@ module Awsm::JIT
           free[pool] << @assigned[other].to_u32
           true
         end
-        if !free[pool].empty?
-          assign(register, free[pool], hints[register])
-        else
-          weakest = active[pool].min_by { |other| @intervals[other].weight }
-          next if @intervals[weakest].weight >= interval.weight
+        usable = ->(machine : UInt32) { pool == 1 || !taken.include?(machine, interval) }
+        unless assign(register, free[pool], hints[register], usable)
+          weakest = nil
+          active[pool].each do |other|
+            next if weakest && @intervals[other].weight >= @intervals[weakest].weight
+            weakest = other if usable.call(@assigned[other].to_u32)
+          end
+          next if weakest.nil? || @intervals[weakest].weight >= interval.weight
           @assigned[register] = @assigned[weakest]
           @assigned[weakest] = -1
           active[pool].delete(weakest)
@@ -462,9 +515,14 @@ module Awsm::JIT
       end
     end
 
-    private def assign(register, free, hint) : Nil
-      wanted = hint >= 0 ? free.index(@assigned[hint].to_u32!) : nil
-      @assigned[register] = (wanted ? free.delete_at(wanted) : free.pop).to_i32
+    # Gives *register* one of the *free* machine registers that are *usable*, if
+    # there is one.
+    private def assign(register, free, hint, usable) : Bool
+      wanted = hint >= 0 && @assigned[hint] >= 0 ? free.index(@assigned[hint].to_u32) : nil
+      wanted = nil if wanted && !usable.call(free[wanted])
+      return false unless wanted ||= free.rindex { |machine| usable.call(machine) }
+      @assigned[register] = free.delete_at(wanted).to_i32
+      true
     end
   end
 end

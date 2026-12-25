@@ -5,9 +5,10 @@ module Awsm::JIT
   # Encodes operations for x86-64 processors with SSE4.2 and POPCNT, which is
   # what the baseline "x86-64-v2" promises.
   #
-  # r10 and r11 are free for use inside a single operation, as are xmm14 and
-  # xmm15. Comparisons leave r11 alone, because `IR::Op::Select` may keep an
-  # operand there. There are too few registers to keep the size of the memory
+  # rax, r10 and r11 are free for use inside a single operation, as are xmm10 to
+  # xmm15. rax holds operands and results that live in slots. Where there are more
+  # of them, instructions use them in memory, or what `taken_registers` says.
+  # There are too few registers to keep the size of the memory
   # and the quantum in one, so these are in the context.
   class CodeGen::X86_64 < CodeGen
     alias Cond = Asm::X86_64::Cond
@@ -22,18 +23,19 @@ module Awsm::JIT
     FRAME    = Asm::X86_64::R13
     MEMORY   = Asm::X86_64::R12
 
-    private RAX    = Asm::X86_64::RAX
-    private RCX    = Asm::X86_64::RCX
-    private RDX    = Asm::X86_64::RDX
-    private RSP    = Asm::X86_64::RSP
-    private RBP    = Asm::X86_64::RBP
-    private RSI    = Asm::X86_64::RSI
-    private RDI    = Asm::X86_64::RDI
-    private T0     = Asm::X86_64::R10
-    private T1     = Asm::X86_64::R11
-    private V0     = 14_u32
-    private V1     = 15_u32
-    private INTS   = [Asm::X86_64::RBX, RSI, RDI, Asm::X86_64::R8, Asm::X86_64::R9]
+    private RAX = Asm::X86_64::RAX
+    private RCX = Asm::X86_64::RCX
+    private RDX = Asm::X86_64::RDX
+    private RSP = Asm::X86_64::RSP
+    private RBP = Asm::X86_64::RBP
+    private RSI = Asm::X86_64::RSI
+    private RDI = Asm::X86_64::RDI
+    private T0  = Asm::X86_64::R10
+    private T1  = Asm::X86_64::R11
+    private V0  = 14_u32
+    private V1  = 15_u32
+    # Those that some instructions need come first, for values that can use them.
+    private INTS   = [RDX, RCX, Asm::X86_64::RBX, RSI, RDI, Asm::X86_64::R8, Asm::X86_64::R9]
     private FLOATS = (0_u32..9_u32).to_a
 
     @masm = Asm::X86_64.new
@@ -48,6 +50,45 @@ module Awsm::JIT
       FLOATS
     end
 
+    private def tied? : Bool
+      true
+    end
+
+    private RCX_BIT     = 1_u32 << 1
+    private RCX_RDX_BIT = 1_u32 << 1 | 1_u32 << 2
+
+    private def taken_registers(inst : IR::Inst) : UInt32
+      case inst.op
+      when .numeric?
+        return 0_u32 if Numeric.comparison?(inst.code) || inst.b == IR::NONE
+        case inst.code
+        when 0x6D..0x70, 0x7F..0x82 then 1_u32 << 2
+        when 0x74..0x78, 0x86..0x8A then inst.b >= 0 ? RCX_BIT : 0_u32
+        else                             0_u32
+        end
+      when .label?, .catch?, .jump?, .branch_compare?, .branch_table?, .return?, .trap?, .trap_unless?, .guard?, .move?,
+           .const?, .const_vector?, .spill?, .reload?, .select?, .shuffle?, .load?, .load_lane?, .store_lane?, .memory_size?,
+           .fence?, .pause?, .publish?, .global_get?, .global_set?, .table_get?, .table_set?, .table_size?,
+           .call?, .call_indirect?, .call_ref?, .helper?, .function_ref?, .field_get?, .field_set?, .array_get?, .array_set?,
+           .array_size?, .tag_ref?, .charge?
+        0_u32
+      when .store?
+        late_value?(inst) ? 0_u32 : RCX_BIT
+      when .vector?
+        int = {inst.dst, inst.a, inst.b, inst.c}.any? { |register| register >= 0 && @registers[register].reg_class.int? }
+        int ? RCX_RDX_BIT : 0_u32
+      when .type_test?
+        RCX_BIT
+      else
+        RCX_RDX_BIT
+      end
+    end
+
+    private def constraint(inst : IR::Inst) : Allocation::Constraint
+      return Allocation::Constraint::None if inst.op.select? && @registers[inst.dst].reg_class.int?
+      super
+    end
+
     private def int_scratch(n : Int32) : UInt32
       case n
       when 0 then RAX
@@ -59,6 +100,124 @@ module Awsm::JIT
 
     private def float_scratch(n : Int32) : UInt32
       10_u32 + n
+    end
+
+    # :section: Operands in slots
+
+    # Where the value of *register* is.
+    private def operand(register : Int32) : Asm::X86_64::Operand
+      location = @locations[register]
+      location >= 0 ? location.to_u32 : slot(slot_of(register))
+    end
+
+    # The value of *register* in its machine register, or in *scratch*.
+    private def fetch(register : Int32, scratch : UInt32) : UInt32
+      location = @locations[register]
+      return location.to_u32 if location >= 0
+      masm.load(true, scratch, slot(slot_of(register)))
+      scratch
+    end
+
+    private def translate(inst : IR::Inst) : Nil
+      case inst.op
+      when .numeric?
+        Numeric.comparison?(inst.code) || inst.b == IR::NONE ? super : translate_binary(inst)
+      when .select?
+        return super unless @registers[inst.dst].reg_class.int?
+        test = compare(inst.code, inst.c, inst.aux, inst.imm)
+        test = invert(test) if inst.flag
+        a, b = operand(inst.a), operand(inst.b)
+        define(inst.dst) { |dst| select_int(test, dst, a, b) }
+      when .guard?
+        test = compare(inst.code, inst.c, inst.aux, inst.imm)
+        test = invert(test) if inst.flag
+        value = use(inst.a, 0)
+        define(inst.dst) { |dst| keep_if(test, dst, value) }
+      when .load?
+        address = use(inst.a, 0)
+        define(inst.dst) { |dst| load_memory(inst, address, dst) }
+      when .store?
+        address = use(inst.a, 0)
+        return store_memory(inst, address, use(inst.b, 1)) unless late_value?(inst)
+        vector = inst.code >= Vector::ACCESS
+        storage = vector ? Storage::B128 : ACCESSES[inst.code - AST::Opcode::I32Load.value][0]
+        mem = memory_address(inst, address, storage.size)
+        # The address is in T0 now.
+        store(storage, @registers[inst.b].reg_class, use(inst.b, 0), mem)
+      when .global_set?
+        value = @registers[inst.a].reg_class.int? ? fetch(inst.a, T1) : use(inst.a, 0)
+        global(inst) { |cell, storage| store_field(storage, @registers[inst.a].reg_class, value, cell, 0) }
+      when .table_get?
+        index = use(inst.a, 0)
+        define(inst.dst) { |dst| table_get(inst, index, dst) }
+      when .table_set?
+        table_address(inst.aux, use(inst.a, 0), TrapCode::TableOutOfBounds)
+        masm.store(true, Mem.new(T1), use(inst.b, 0))
+      when .field_get?
+        object = use(inst.a, 0)
+        check_null(inst, object)
+        define(inst.dst) do |dst|
+          load_field(Storage.new(inst.code), inst.flag, @registers[inst.dst].reg_class, dst, object, inst.imm.to_i32)
+        end
+      when .field_set?
+        object = use(inst.a, 0)
+        check_null(inst, object)
+        reg_class = @registers[inst.b].reg_class
+        value = reg_class.int? ? fetch(inst.b, T1) : use(inst.b, 0)
+        store_field(Storage.new(inst.code), reg_class, value, object, inst.imm.to_i32)
+      when .array_get?
+        array, index = use(inst.a, 0), fetch(inst.b, T1)
+        define(inst.dst) { |dst| array_get(inst, array, index, dst) }
+      when .array_set?
+        storage = Storage.new(inst.code)
+        mem = element_address(use(inst.a, 0), fetch(inst.b, T1), storage)
+        store(storage, @registers[inst.c].reg_class, use(inst.c, 0), mem)
+      when .array_size?
+        array = use(inst.a, 0)
+        emit_jump_if(compare(EQZ64, array, nil, 0_u64), trap_label(TrapCode::NullArrayReference))
+        define(inst.dst) { |dst| masm.load(false, dst, Mem.new(array, offsetof(Abi::ArrayObject, @size))) }
+      else
+        super
+      end
+    end
+
+    # Whether the address of a store no longer depends on the register of its first
+    # operand once it is checked, which leaves that to the value.
+    private def late_value?(inst : IR::Inst) : Bool
+      storage = inst.code >= Vector::ACCESS ? Storage::B128 : ACCESSES[inst.code - AST::Opcode::I32Load.value][0]
+      inst.imm <= UInt32::MAX && reserved?(inst.aux, inst.imm + storage.size)
+    end
+
+    private def translate_binary(inst : IR::Inst) : Nil
+      return super_numeric(inst) unless @registers[inst.dst].reg_class.int?
+      op = (inst.code >= 0x7C ? inst.code - 0x7C : inst.code - 0x6A)
+      b = inst.b >= 0 ? operand(inst.b) : nil
+      if b.is_a?(Mem)
+        scratch = case op
+                  when 3..6   then T1
+                  when 10..14 then RCX
+                  end
+        b = fetch(inst.b, scratch) if scratch
+      end
+      # The first operand can be loaded right where the result will be.
+      into = @locations[inst.dst]
+      into = RAX.to_i32 if into < 0 || into == b || (3..6).includes?(op)
+      a = fetch(inst.a, into.to_u32)
+      define(inst.dst) { |dst| int_binary(inst.code >= 0x7C, op, dst, a, b, inst.imm) }
+    end
+
+    private def super_numeric(inst : IR::Inst) : Nil
+      a, b = use(inst.a, 0), inst.b >= 0 ? use(inst.b, 1) : nil
+      define(inst.dst) { |dst| numeric(inst.code, dst, a, b, inst.imm) }
+    end
+
+    # Compares virtual registers, with at most one of them in a scratch register.
+    private def compare(code : UInt32, a : Int32, b : Int32, imm : UInt64, n : Int32 = 0) : Test
+      return super if @registers[a].reg_class.fp?
+      left = operand(a)
+      right = b >= 0 ? operand(b) : nil
+      left = use(a, 0) if left.is_a?(Mem) && right.is_a?(Mem)
+      compare_ints(AST::Opcode.new(code.to_u16), left, right, imm)
     end
 
     # :section: Moves
@@ -436,21 +595,30 @@ module Awsm::JIT
       if opcode.value >= AST::Opcode::F32Eq.value
         return compare_floats(opcode.value >= AST::Opcode::F64Eq.value, (code - AST::Opcode::F32Eq.value) % 6, a, b.not_nil!)
       end
+      compare_ints(opcode, a, b, imm)
+    end
+
+    private def compare_ints(opcode : AST::Opcode, a : Asm::X86_64::Operand, b : Asm::X86_64::Operand?, imm : UInt64) : Test
       wide = opcode.value >= AST::Opcode::I64Eqz.value
       if opcode.i32_eqz? || opcode.i64_eqz?
-        masm.test(wide, a, a)
+        a.is_a?(Mem) ? masm.alu_imm(Alu::Cmp, wide, a, 0) : masm.test(wide, a, a)
         return Test.new(Cond::E.value.to_u32)
       end
-      if b
-        masm.alu(Alu::Cmp, wide, a, b)
-      elsif !wide || fits?(imm)
-        masm.alu_imm(Alu::Cmp, wide, a, imm.to_i32!)
-      else
+      if b.nil? && wide && !fits?(imm)
         masm.mov_imm(T0, imm)
-        masm.alu(Alu::Cmp, wide, a, T0)
+        b = T0
+      end
+      case b
+      in Nil
+        imm == 0 && a.is_a?(UInt32) ? masm.test(wide, a, a) : masm.alu_imm(Alu::Cmp, wide, a, imm.to_i32!)
+      in UInt32
+        # Both forms have the operands in this order.
+        a.is_a?(Mem) ? masm.alu(Alu::Cmp, wide, a, b) : masm.alu(Alu::Cmp, wide, a, b)
+      in Mem
+        masm.alu(Alu::Cmp, wide, a.as(UInt32), b)
       end
       first = wide ? AST::Opcode::I64Eq : AST::Opcode::I32Eq
-      Test.new(CONDITIONS[code - first.value].value.to_u32)
+      Test.new(CONDITIONS[opcode.value - first.value].value.to_u32)
     end
 
     private CONDITIONS = [Cond::E, Cond::NE, Cond::L, Cond::B, Cond::G, Cond::A, Cond::LE, Cond::BE, Cond::GE, Cond::AE]
@@ -505,16 +673,29 @@ module Awsm::JIT
       p66(0xEB, dst, V0) # por
     end
 
-    private def select_int(test : Test, dst : UInt32, a : UInt32, b : UInt32) : Nil
+    # dst = the test holds ? a : b. *dst* may be the register of either.
+    private def select_int(test : Test, dst : UInt32, a : Asm::X86_64::Operand, b : Asm::X86_64::Operand) : Nil
       cond = Cond.new(test.cond.to_u8)
-      if test.unordered > 0
-        masm.mov(true, dst, a)
-        masm.cmov(cond.invert, true, dst, b)
-        masm.cmov(Cond::P, true, dst, b)
+      if test.unordered > 0 || (test.unordered == 0 && dst == a)
+        # Starts with a, and has b if one of the conditions says so.
+        target = dst == b ? T1 : dst
+        move_int(target, a)
+        masm.cmov(cond.invert, true, target, b)
+        masm.cmov(Cond::P, true, target, b) if test.unordered > 0
       else
-        masm.mov(true, dst, b)
-        masm.cmov(cond, true, dst, a)
-        masm.cmov(Cond::P, true, dst, a) if test.unordered < 0
+        target = dst == a ? T1 : dst
+        move_int(target, b)
+        masm.cmov(cond, true, target, a)
+        masm.cmov(Cond::P, true, target, a) if test.unordered < 0
+      end
+      move_int(dst, target)
+    end
+
+    # Moves without changing the flags.
+    private def move_int(dst : UInt32, src : Asm::X86_64::Operand) : Nil
+      case src
+      in UInt32 then masm.mov(true, dst, src) unless dst == src
+      in Mem    then masm.load(true, dst, src)
       end
     end
 
@@ -554,7 +735,7 @@ module Awsm::JIT
     end
 
     # *op* counts from `add` in the order of the opcodes.
-    private def int_binary(wide : Bool, op : UInt32, dst : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Nil
+    private def int_binary(wide : Bool, op : UInt32, dst : UInt32, a : UInt32, b : Asm::X86_64::Operand?, imm : UInt64) : Nil
       return if b.nil? && int_constant(wide, op, dst, a, imm)
       constant = b.nil?
       unless b
@@ -563,7 +744,7 @@ module Awsm::JIT
       end
       case op
       when 0
-        if dst == a || dst == b
+        if dst == a || dst == b || b.is_a?(Mem)
           commute(dst, a, b) { |other| masm.alu(Alu::Add, wide, dst, other) }
         else
           masm.lea(wide, dst, Mem.new(a, 0, b))
@@ -574,12 +755,12 @@ module Awsm::JIT
         masm.alu(Alu::Sub, wide, target, b)
         move(IR::RegClass::Int, dst, target)
       when 2    then commute(dst, a, b) { |other| masm.imul(wide, dst, other) }
-      when 3..6 then divide(wide, op, dst, a, b, constant ? imm : nil)
+      when 3..6 then divide(wide, op, dst, a, b.as(UInt32), constant ? imm : nil)
       when 7    then commute(dst, a, b) { |other| masm.alu(Alu::And, wide, dst, other) }
       when 8    then commute(dst, a, b) { |other| masm.alu(Alu::Or, wide, dst, other) }
       when 9    then commute(dst, a, b) { |other| masm.alu(Alu::Xor, wide, dst, other) }
       else
-        move(IR::RegClass::Int, RCX, b)
+        move(IR::RegClass::Int, RCX, b.as(UInt32))
         move(IR::RegClass::Int, dst, a)
         masm.shift_cl(SHIFTS[op - 10], wide, dst)
       end
@@ -588,7 +769,7 @@ module Awsm::JIT
     private SHIFTS = [Shift::Shl, Shift::Sar, Shift::Shr, Shift::Rol, Shift::Ror]
 
     # Puts one operand in *dst* and yields the other.
-    private def commute(dst : UInt32, a : UInt32, b : UInt32, &) : Nil
+    private def commute(dst : UInt32, a : UInt32, b : Asm::X86_64::Operand, &) : Nil
       if dst == b
         yield a
       else
