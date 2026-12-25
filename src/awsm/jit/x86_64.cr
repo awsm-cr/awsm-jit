@@ -1,6 +1,7 @@
 require "./code_gen"
 
 module Awsm::JIT
+  # :nodoc:
   # Encodes operations for x86-64 processors with SSE4.2 and POPCNT, which is
   # what the baseline "x86-64-v2" promises.
   #

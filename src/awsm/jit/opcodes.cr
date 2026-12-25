@@ -1,6 +1,7 @@
 require "./ir"
 
 module Awsm::JIT
+  # :nodoc:
   # Classification of the instructions that `IR::Op::Numeric`, `Load` and
   # `Store` carry as their `code`.
   module Numeric
@@ -39,6 +40,7 @@ module Awsm::JIT
     end
   end
 
+  # :nodoc:
   # Classification of vector instructions.
   module Vector
     # Added to the `code` of vector instructions in `IR::Op::Load` and `Store`.

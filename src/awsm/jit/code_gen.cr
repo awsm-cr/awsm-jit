@@ -155,6 +155,7 @@ module Awsm::JIT
 
     # :section: Driver
 
+    # Generates the code of the function.
     def generate : CompiledFunction
       emit_entry
       load_initial_locals

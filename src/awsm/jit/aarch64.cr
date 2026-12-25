@@ -1,6 +1,7 @@
 require "./code_gen"
 
 module Awsm::JIT
+  # :nodoc:
   # Encodes operations for AArch64.
   #
   # x16 and x17 are free for use inside a single operation, as are v26 and v27.
@@ -909,6 +910,7 @@ module Awsm::JIT
     end
   end
 
+  # :nodoc:
   # Range of floating point numbers that convert to an integer.
   module TruncationLimits
     # Lower limit, whether it is included, and the excluded upper limit for a

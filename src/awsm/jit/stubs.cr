@@ -2,6 +2,7 @@ require "./aarch64"
 require "./x86_64"
 
 module Awsm::JIT
+  # :nodoc:
   # Native code shared by all functions: entry from the host, calls between
   # instances, and calls into the runtime.
   #

@@ -1,6 +1,7 @@
 require "./x86_64"
 
 module Awsm::JIT
+  # :nodoc:
   class CodeGen::X86_64
     # Encoding of an instruction that takes two vectors: its opcode, whether it
     # is in the `0F 38` map, its prefix otherwise, and whether the operands are

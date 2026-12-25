@@ -1,4 +1,5 @@
 module Awsm::JIT
+  # :nodoc:
   # The register machine that lowering targets and `CodeGen` translates.
   module IR
     # Register class of a value.

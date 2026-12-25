@@ -15,6 +15,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  docs:
+    uses: awsm-cr/awsm/.github/workflows/docs.yml@main
+
   test:
     name: Specs (${{ matrix.os }}${{ matrix.flags }})
     runs-on: ${{ matrix.os }}

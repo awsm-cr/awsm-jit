@@ -10,6 +10,7 @@ module Awsm::JIT
     getter tags : Array(Types::TagType)
     # Number of imported functions.
     getter import_count : Int32
+    # Where an instance keeps what generated code uses.
     getter layout : InstanceLayout { InstanceLayout.new(self) }
 
     @struct_layouts : Array(StructLayout?)
@@ -46,6 +47,7 @@ module Awsm::JIT
       func_type(@tags[index].type_idx).params
     end
 
+    # Where the fields of struct type *index* are.
     def struct_layout(index : UInt32) : StructLayout
       @struct_layouts[index] || raise Error::ValidationError.new("Type #{index} is not a struct type")
     end

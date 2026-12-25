@@ -1,6 +1,7 @@
 require "./ir"
 
 module Awsm::JIT
+  # :nodoc:
   # A fixed-size set of small integers.
   struct BitSet
     @words : Slice(UInt64)
@@ -44,6 +45,7 @@ module Awsm::JIT
     end
   end
 
+  # :nodoc:
   # Assigns machine registers to the values of a function by linear scan.
   #
   # A value keeps one location for its whole life: a register, or its slot. A

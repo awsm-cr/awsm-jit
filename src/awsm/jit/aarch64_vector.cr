@@ -1,6 +1,7 @@
 require "./aarch64"
 
 module Awsm::JIT
+  # :nodoc:
   class CodeGen::AArch64
     # Operand order and encoding of instructions that take two vectors.
     private record Same, u : Int32, size : Int32, op : Int32, swap : Bool = false, negate : Bool = false

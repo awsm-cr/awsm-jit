@@ -175,6 +175,7 @@ module Awsm::JIT
     end
   end
 
+  # :nodoc:
   # The stubs of this process.
   module Stubs
     @@region = Asm::ExecutableRegion.new
