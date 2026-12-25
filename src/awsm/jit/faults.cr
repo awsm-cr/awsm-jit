@@ -36,6 +36,13 @@ module Awsm::JIT
       private MEMORY  =  4
     {% end %}
 
+    # The garbage collector looks for references from the stack pointer of a stopped
+    # thread on. While that is on the signal stack, it would miss all those on the
+    # stack of the fiber. Linux stops threads with a signal, which waits until the
+    # handler is done because it blocks them all. macOS stops them anywhere, so the
+    # handler must stay on the stack of the fiber.
+    private FLAGS = {{ flag?(:darwin) ? 0 : 1 }} * LibC::SA_ONSTACK | LibC::SA_SIGINFO
+
     # Address of `Stub::Fault`, or zero before `install`.
     @@stub = 0_u64
     @@lock = Sync::RWLock.new
@@ -56,9 +63,9 @@ module Awsm::JIT
         @@stub = stub.address
         @@previous = LibC.malloc(sizeof(LibC::Sigaction) * 2).as(LibC::Sigaction*)
         action = LibC::Sigaction.new
-        action.sa_flags = LibC::SA_ONSTACK | LibC::SA_SIGINFO
+        action.sa_flags = FLAGS
         action.sa_sigaction = LibC::SigactionHandlerT.new { |signal, info, context| Faults.handle(signal, info, context) }
-        LibC.sigemptyset(pointerof(action.@sa_mask))
+        LibC.sigfillset(pointerof(action.@sa_mask))
         {LibC::SIGSEGV, LibC::SIGBUS}.each_with_index do |signal, i|
           LibC.sigaction(signal, nil, @@previous + i)
           raise RuntimeError.from_errno("sigaction") if LibC.sigaction(signal, pointerof(action), nil) != 0

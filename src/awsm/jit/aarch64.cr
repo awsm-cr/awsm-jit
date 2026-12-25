@@ -113,7 +113,13 @@ module Awsm::JIT
         masm.mov_imm(T0, low)
         return vector ? masm.dup(3, dst, T0) : masm.fmov_from_int(true, dst, T0)
       end
-      masm.ldr_label(vector, dst, constant_label(low, vector ? high : 0_u64))
+      return masm.ldr_label(vector, dst, constant_label(low, vector ? high : 0_u64)) unless @far
+      # The constants behind the code may be further away than an instruction reaches.
+      masm.mov_imm(T0, low)
+      masm.fmov_from_int(true, dst, T0)
+      return unless vector
+      masm.mov_imm(T0, high)
+      masm.ins(3, dst, 1, T0)
     end
 
     private def emit_number(value : UInt64) : Nil

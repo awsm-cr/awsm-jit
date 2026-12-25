@@ -93,6 +93,9 @@ module Awsm::JIT
     # Generated instructions that one unit of metered work pays for, at most.
     private MAX_WORK = 16
 
+    # Instructions of the largest function that costs nothing to call.
+    private FREE_LEAF = 16
+
     # Stack entries that may mirror a local while others are assigned.
     private MAX_MIRRORS = 64
 
@@ -132,15 +135,22 @@ module Awsm::JIT
       start_charge(1_u64)
       lower_body(body)
       emit_return if @reachable
-      finish_charge
-      pay_nothing unless @metered || @function.has_loop? || @function.insts.any?(&.op.calls?)
+      if @metered
+        finish_charge
+      else
+        first = @function.insts.index!(&.op.charge?)
+        pay_for_size(first, leaf: !@function.has_loop? && @function.insts.none?(&.op.calls?))
+      end
       @function
     end
 
-    # Without loops and calls a function soon returns to what does pay for work.
-    private def pay_nothing : Nil
-      first = @function.insts.index!(&.op.charge?)
-      @function.insts[first] = @function.insts[first].copy_with(imm: 0_u64)
+    # Without metering, the `Charge` at *index* pays for all code from there on, so
+    # that much of it cannot keep other fibers waiting. The code of a small *leaf*
+    # is free: its callers pay for the call.
+    private def pay_for_size(index : Int32, leaf : Bool = false) : Nil
+      size = @function.insts.size - index
+      cost = leaf && size <= FREE_LEAF ? 0 : Math.max(1, size // MAX_WORK)
+      @function.insts[index] = @function.insts[index].copy_with(imm: cost.to_u64)
     end
 
     private def declare_local(type : Types::ValueType) : Nil
@@ -186,7 +196,7 @@ module Awsm::JIT
 
     # Starts code that is paid for separately from what precedes it.
     private def start_charge(cost : UInt64 = 0_u64) : Nil
-      finish_charge if @cost > 0
+      finish_charge if @metered && @cost > 0
       @charge = @function.insts.size
       @cost = cost
       emit(IR::Op::Charge, imm: cost)
@@ -196,7 +206,7 @@ module Awsm::JIT
     # arguments, so the code that was generated sets a lower bound.
     private def finish_charge : Nil
       cost = @cost
-      cost = Math.max(cost, ((@function.insts.size - @charge) // MAX_WORK).to_u64) if @metered
+      cost = Math.max(cost, ((@function.insts.size - @charge) // MAX_WORK).to_u64)
       @function.insts[@charge] = @function.insts[@charge].copy_with(imm: cost)
     end
 
@@ -594,7 +604,9 @@ module Awsm::JIT
       @function.has_loop = true
       place_label(block.label.not_nil!)
       start_charge(1_u64)
+      charge = @charge
       lower_body(inst.body)
+      pay_for_size(charge) unless @metered
       @blocks.pop
     end
 
