@@ -62,7 +62,7 @@ References are single words: zero is null, odd words are `i31`, words that end i
 
 The processor checks most of them. Whoever creates a memory with 32-bit addresses reserves `RESERVED_MEMORY` bytes of address space from its base on, whatever its size and maximum are: 4 GiB for the address, and `RESERVED_OFFSETS` (32 MiB) for the offset and size of the access. What does not belong to the memory yet is inaccessible. Accesses to the first memory therefore have no check, and one that is out of bounds makes the system send `SIGSEGV` or `SIGBUS`.
 
-The handler (`Faults`) looks at two things: whether the instruction is generated code (`ExecutableRegion.include?`), and whether the address is in the reservation of the current memory. If so, it lets the thread continue at `Stub::Fault`, which is ordinary code again: it saves the registers and calls `Helper::Fault`, which finds the instruction in `CompiledFunction#accesses`, settles the quantum and raises the trap. The handler itself takes no locks and allocates nothing. All other faults go to the handler that was there before, which usually is Crystal's own.
+The handler (`Faults`) looks at two things: whether the instruction is generated code (`ExecutableRegion.include?`), and whether the address is in the reservation of the current memory. If so, it lets the thread continue at `Stub::Fault`, which is ordinary code again: it saves the registers and calls `Helper::Fault`, which finds the instruction in `CompiledFunction#accesses`, settles the quantum and raises the trap. The handler itself takes no locks and allocates nothing. The garbage collector must never find a thread on the signal stack, since it would miss what the stack of the fiber refers to. Linux stops threads with a signal, so the handler blocks all signals there. macOS stops them anywhere, so there the handler runs on the stack of the fiber. All other faults go to the handler that was there before, which usually is Crystal's own.
 
 A store that is partly out of bounds must not write anything. Where the processor does not promise that, for more than one byte on AArch64 and more than eight on x86-64, the last byte is read first.
 
@@ -110,7 +110,7 @@ Generated code checks operands explicitly, and leaves only the [bounds of memory
 
 `try_table` costs nothing until something is thrown. `CompiledFunction#handlers` and `#sites` tell the runtime which handler covers the instruction that made a call, and it walks the frames to find one.
 
-Calls and loop iterations use up a quantum. When it is spent, the code calls back so that other fibers can run. With metering, every instruction uses it up, and the same check also enforces the limit. Without metering no counting code is generated, and functions without loops and calls do not look at the quantum at all.
+Calls and loop iterations use up a quantum. When it is spent, the code calls back so that other fibers can run. With metering, every instruction uses it up, and the same check also enforces the limit. Without metering a call and an iteration cost one unit for every 16 instructions of the function or loop, and at least one, so that other fibers wait for no longer when these are large. Only a function of up to 16 instructions without loops and calls costs nothing: it returns to code that pays for the call.
 
 ## Trust
 

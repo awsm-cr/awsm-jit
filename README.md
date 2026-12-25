@@ -49,7 +49,7 @@ Any host can generate code for either architecture. [ARCHITECTURE.md](ARCHITECTU
 
 ## Signals
 
-The first module that is compiled installs a handler for `SEGV` and `BUS` in the whole process. It deals with faults that generated code causes in its own memory, and passes all others to the handler that was there before, so Crystal still reports invalid memory accesses.
+The first module that is compiled installs a handler for `SEGV` and `BUS` in the whole process. It deals with faults that generated code causes in its own memory, and passes all others to the handler that was there before, so Crystal still reports invalid memory accesses. On macOS it no longer reports that the stack of the main thread overflowed: the process ends without a message.
 
 If your program or a library handles these signals too, install that handler first, or have it pass on what it does not know. Otherwise compile with `-Dawsm_explicit_bounds_checks`: then code compares every address with the size of the memory, which makes it somewhat slower, and no signal is touched. A debugger may stop at these signals. Tell it to pass them on.
 
