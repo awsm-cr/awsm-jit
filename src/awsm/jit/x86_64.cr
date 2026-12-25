@@ -180,6 +180,27 @@ module Awsm::JIT
       masm.store(true, Mem.new(CONTEXT, offsetof(Abi::Context, @memory_size)), RAX)
     end
 
+    # :section: Speculation
+
+    # Clears *register* if *failed* holds. Belongs after the branch for that,
+    # which leaves the flags alone. *zero* is a register to put zero in.
+    private def guard(register : UInt32, failed : Cond, zero : UInt32) : Nil
+      return unless GUARDED
+      masm.mov_imm_keep_flags(zero, 0_u64)
+      masm.cmov(failed, true, register, zero)
+    end
+
+    private def keep_if(test : Test, dst : UInt32, a : UInt32) : Nil
+      move(IR::RegClass::Int, dst, a)
+      guard(dst, Cond.new(test.cond.to_u8).invert, T0)
+    end
+
+    # Goes where *target* says.
+    private def jump_indirect(target : Asm::X86_64::Operand) : Nil
+      masm.jmp_indirect(target)
+      masm.int3 if GUARDED
+    end
+
     # :section: Control flow
 
     private def emit_entry : Nil
@@ -227,6 +248,7 @@ module Awsm::JIT
     private def emit_return : Nil
       emit_leave
       masm.ret
+      masm.int3 if GUARDED
     end
 
     private def emit_landing : Nil
@@ -269,7 +291,7 @@ module Awsm::JIT
       masm.lea_label(T0, table)
       masm.movsx(true, 32, T1, Mem.new(T0, 0, T1, 2))
       masm.alu(Alu::Add, true, T0, T1)
-      masm.jmp_indirect(T0)
+      jump_indirect(T0)
       masm.bind(table)
       targets.each { |target| masm.table_entry(target, table) }
     end
@@ -287,7 +309,7 @@ module Awsm::JIT
       masm.bind(label)
       masm.lea_label(RAX, label)
       masm.load(true, RCX, context(offsetof(Abi::Context, @table)))
-      masm.jmp_indirect(Mem.new(RCX, Stub::Raise.table_index * 8))
+      jump_indirect(Mem.new(RCX, Stub::Raise.table_index * 8))
     end
 
     # Calls through the table. Changes rax.
@@ -332,9 +354,9 @@ module Awsm::JIT
     # in T0.
     private def tail_call(code : Mem?) : Nil
       emit_leave
-      return masm.jmp_indirect(code) if code
+      return jump_indirect(code) if code
       masm.load(true, RAX, context(offsetof(Abi::Context, @table)))
-      masm.jmp_indirect(Mem.new(RAX, Stub::TailCallOther.table_index * 8))
+      jump_indirect(Mem.new(RAX, Stub::TailCallOther.table_index * 8))
     end
 
     # Calls the function in T0, which may belong to another instance.
@@ -345,6 +367,8 @@ module Awsm::JIT
       position = @inst.position
       defer do |slow, resume|
         masm.jcc(Cond::NE, slow)
+        # Code of another module would misinterpret this instance.
+        guard(T0, Cond::NE, T1)
         masm.call_indirect(Mem.new(T0, offsetof(Abi::Function, @code)))
         record_site
         @deferred << -> do
@@ -366,8 +390,8 @@ module Awsm::JIT
     end
 
     private def call_indirect(inst : IR::Inst, index : UInt32) : Nil
-      table_base(inst, index, TrapCode::UndefinedElement)
-      masm.load(true, RDX, Mem.new(T1, 0, index, 3))
+      table_address(inst, index, TrapCode::UndefinedElement)
+      masm.load(true, RDX, Mem.new(T1))
       masm.test(true, RDX, RDX)
       jump_if(Cond::E, trap_label(TrapCode::UninitializedElement))
       masm.load(true, T0, Mem.new(RDX))
@@ -376,19 +400,21 @@ module Awsm::JIT
       masm.bind(done)
       jump_if(Cond::NE, trap_label(TrapCode::IndirectCallTypeMismatch))
       masm.mov(true, T0, RDX)
+      guard(T0, Cond::NE, T1)
       call_function(inst.imm.to_i32, inst.flag)
     end
 
     # Sets the flags to equal if the runtime type in *type* is a subtype of type
-    # *index*. May go to *done* early. Changes T1.
+    # *index*. May go to *done* early. Changes *type* and T1.
     private def compare_type(type : UInt32, index : Int32, depth : Int32, final : Bool, done : Asm::Label) : Nil
+      return masm.alu(Alu::Cmp, true, type, Mem.new(INSTANCE, @layout.types + index * 8)) if final
+      if depth >= MIN_ANCESTORS
+        masm.alu_imm(Alu::Cmp, false, Mem.new(type, offsetof(Abi::TypeInfo, @depth)), depth)
+        # Not equal, because a lower depth differs.
+        masm.jcc(Cond::B, done)
+        guard(type, Cond::B, T1)
+      end
       load_instance(T1, @layout.types + index * 8)
-      masm.alu(Alu::Cmp, true, type, T1)
-      return if final
-      masm.jcc(Cond::E, done)
-      masm.alu_imm(Alu::Cmp, false, Mem.new(type, offsetof(Abi::TypeInfo, @depth)), depth)
-      # Not equal, because a lower depth differs.
-      masm.jcc(Cond::B, done)
       masm.alu(Alu::Cmp, true, T1, Mem.new(type, sizeof(Abi::TypeInfo) + depth * 8))
     end
 
@@ -465,15 +491,30 @@ module Awsm::JIT
     end
 
     private def select_if(reg_class : IR::RegClass, test : Test, dst : UInt32, a : UInt32, b : UInt32) : Nil
-      if reg_class.int? && test.unordered == 0
-        masm.mov(true, dst, b)
-        masm.cmov(Cond.new(test.cond.to_u8), true, dst, a)
+      return select_int(test, dst, a, b) if reg_class.int?
+      # There are no conditional moves for these. A branch would take a time that
+      # depends on the condition, which a program may rely on not to happen.
+      masm.mov_imm_keep_flags(T1, 0_u64)
+      masm.mov_imm_keep_flags(RAX, UInt64::MAX)
+      select_int(test, T0, RAX, T1)
+      p66(0x6E, V0, T0, wide: true)          # movq
+      p66(0x6C, V0, V0) if reg_class.vector? # punpcklqdq
+      masm.movaps(dst, a)
+      p66(0xDB, dst, V0) # pand
+      p66(0xDF, V0, b)   # pandn
+      p66(0xEB, dst, V0) # por
+    end
+
+    private def select_int(test : Test, dst : UInt32, a : UInt32, b : UInt32) : Nil
+      cond = Cond.new(test.cond.to_u8)
+      if test.unordered > 0
+        masm.mov(true, dst, a)
+        masm.cmov(cond.invert, true, dst, b)
+        masm.cmov(Cond::P, true, dst, b)
       else
-        done = masm.label
-        move(reg_class, dst, a)
-        emit_jump_if(test, done)
-        move(reg_class, dst, b)
-        masm.bind(done)
+        masm.mov(true, dst, b)
+        masm.cmov(cond, true, dst, a)
+        masm.cmov(Cond::P, true, dst, a) if test.unordered < 0
       end
     end
 
@@ -860,53 +901,80 @@ module Awsm::JIT
     # Checks that *size* bytes at *address* plus the offset are in bounds, and
     # returns where they are. That may involve T0 and T1.
     private def memory_address(inst : IR::Inst, address : UInt32, size : Int32) : Mem
-      base = MEMORY
-      if inst.aux != 0
-        load_instance(T1, @layout.memories + inst.aux * 8)
-        base = T1
-      end
+      base = inst.aux == 0 ? MEMORY : T1
       ending = inst.imm &+ size
       if inst.imm <= UInt32::MAX && checked?(inst.a, inst.aux, ending)
-        masm.load(true, T1, Mem.new(T1)) if inst.aux != 0
-        return Mem.new(base, inst.imm.to_i32, address) if inst.imm <= Int32::MAX
-        masm.mov_imm(T0, inst.imm)
-        masm.alu(Alu::Add, true, T0, address)
-        return Mem.new(base, 0, T0)
+        if inst.aux != 0
+          load_instance(T1, @layout.memories + inst.aux * 8)
+          masm.load(true, T1, Mem.new(T1))
+        end
+        return present_address(base, address, inst.imm)
       end
 
       out_of_bounds = trap_label(TrapCode::MemoryOutOfBounds)
       if inst.imm > UInt64::MAX - size
         masm.jmp(out_of_bounds)
-        return Mem.new(MEMORY, 0, address)
+        return Mem.new(MEMORY)
       end
       if ending <= Int32::MAX && !inst.flag
         masm.lea(true, T0, Mem.new(address, ending.to_i32))
       else
         masm.mov_imm(T0, ending)
         masm.alu(Alu::Add, true, T0, address)
-        jump_if(Cond::B, out_of_bounds) if inst.flag
+        if inst.flag
+          # The highest number is always out of bounds.
+          masm.alu(Alu::Sbb, true, T1, T1)
+          masm.alu(Alu::Or, true, T0, T1)
+        end
       end
+      load_instance(T1, @layout.memories + inst.aux * 8) if inst.aux != 0
       size_at = inst.aux == 0 ? context(offsetof(Abi::Context, @memory_size)) : Mem.new(T1, offsetof(Abi::Memory, @size))
-      masm.alu(Alu::Cmp, true, T0, size_at)
-      inst.aux == 0 && shared?(0) ? check_grown(size_at, out_of_bounds) : jump_if(Cond::A, out_of_bounds)
+      # In this order, one flag tells the result.
+      masm.alu(Alu::Cmp, true, size_at, T0)
+      inst.aux == 0 && shared?(0) ? check_grown(size_at, out_of_bounds) : jump_if(Cond::B, out_of_bounds)
       masm.load(true, T1, Mem.new(T1)) if inst.aux != 0
-      @checked[inst.a] = Checked.new(inst.aux, ending) if inst.imm <= UInt32::MAX
-      return Mem.new(base, inst.imm.to_i32, address) if inst.imm <= Int32::MAX
-      Mem.new(base, -size, T0)
+      if !GUARDED
+        remember_check(inst, ending) if inst.imm <= UInt32::MAX
+        inst.imm <= Int32::MAX ? Mem.new(base, inst.imm.to_i32, address) : Mem.new(base, -size, T0)
+      elsif inst.imm <= UInt32::MAX && always_present?(inst.aux, ending)
+        # An address of zero is harmless.
+        if shared_check?(inst, ending)
+          guard(address, Cond::B, T0)
+          remember_check(inst, ending)
+          present_address(base, address, inst.imm)
+        else
+          masm.mov_imm_keep_flags(T0, 0_u64)
+          masm.cmov(Cond::AE, true, T0, address)
+          present_address(base, T0, inst.imm)
+        end
+      else
+        # The offset alone may be out of bounds, so clear all of it.
+        masm.lea(true, T0, Mem.new(base, -size, T0))
+        guard(T0, Cond::B, T1)
+        Mem.new(T0)
+      end
+    end
+
+    # Where something in bounds is. *base* may be T1 and *index* T0.
+    private def present_address(base : UInt32, index : UInt32, offset : UInt64) : Mem
+      return Mem.new(base, offset.to_i32, index) if offset <= Int32::MAX
+      masm.lea(true, T0, Mem.new(base, 0, index))
+      masm.mov_imm(T1, offset)
+      Mem.new(T0, 0, T1)
     end
 
     # Goes to *out_of_bounds* if T0 is above the current size of the first memory,
     # after it was compared with the last known one at *known*.
     private def check_grown(known : Mem, out_of_bounds : Asm::Label) : Nil
       defer do |slow, resume|
-        jump_if(Cond::A, slow)
+        jump_if(Cond::B, slow)
         @deferred << -> do
           masm.bind(slow)
           load_instance(T1, @layout.memories)
           masm.load(true, T1, Mem.new(T1, offsetof(Abi::Memory, @size)))
           masm.store(true, known, T1)
-          masm.alu(Alu::Cmp, true, T0, T1)
-          jump_if(Cond::A, out_of_bounds)
+          masm.alu(Alu::Cmp, true, T1, T0)
+          jump_if(Cond::B, out_of_bounds)
           masm.jmp(resume)
           nil
         end
@@ -996,34 +1064,40 @@ module Awsm::JIT
       masm.shift_imm(Shift::Shr, true, dst, 16)
     end
 
-    # Leaves the base of the table in T1 after checking the index.
-    private def table_base(inst : IR::Inst, index : UInt32, trap : TrapCode) : Nil
+    # Leaves the address of an element in T1 after checking the index.
+    private def table_address(inst : IR::Inst, index : UInt32, trap : TrapCode) : Nil
       load_instance(T1, @layout.tables + inst.aux * 8)
       masm.alu(Alu::Cmp, true, index, Mem.new(T1, offsetof(Abi::Table, @size)))
       jump_if(Cond::AE, trap_label(trap))
       masm.load(true, T1, Mem.new(T1))
+      masm.lea(true, T1, Mem.new(T1, 0, index, 3))
+      guard(T1, Cond::AE, T0)
     end
 
     private def table_get(inst : IR::Inst, index : UInt32, dst : UInt32) : Nil
-      table_base(inst, index, TrapCode::TableOutOfBounds)
-      masm.load(true, dst, Mem.new(T1, 0, index, 3))
+      table_address(inst, index, TrapCode::TableOutOfBounds)
+      masm.load(true, dst, Mem.new(T1))
     end
 
     private def table_set(inst : IR::Inst, index : UInt32, value : UInt32) : Nil
-      table_base(inst, index, TrapCode::TableOutOfBounds)
-      masm.store(true, Mem.new(T1, 0, index, 3), value)
+      table_address(inst, index, TrapCode::TableOutOfBounds)
+      masm.store(true, Mem.new(T1), value)
     end
 
     # Checks the index and returns where the element is.
     private def element_address(array : UInt32, index : UInt32, storage : Storage) : Mem
       masm.test(true, array, array)
       jump_if(Cond::E, trap_label(TrapCode::NullArrayReference))
+      if storage.b128?
+        masm.mov(true, T0, index)
+        masm.shift_imm(Shift::Shl, true, T0, 4)
+      end
       masm.alu(Alu::Cmp, false, index, Mem.new(array, offsetof(Abi::ArrayObject, @size)))
       jump_if(Cond::AE, trap_label(TrapCode::ArrayOutOfBounds))
-      return Mem.new(array, sizeof(Abi::ArrayObject), index, storage.shift) unless storage.b128?
-      masm.mov(true, T0, index)
-      masm.shift_imm(Shift::Shl, true, T0, 4)
-      Mem.new(array, sizeof(Abi::ArrayObject), T0)
+      element = storage.b128? ? Mem.new(array, 0, T0) : Mem.new(array, 0, index, storage.shift)
+      masm.lea(true, T0, element)
+      guard(T0, Cond::AE, T1)
+      Mem.new(T0, sizeof(Abi::ArrayObject))
     end
 
     private def array_get(inst : IR::Inst, array : UInt32, index : UInt32, dst : UInt32) : Nil
@@ -1046,7 +1120,13 @@ module Awsm::JIT
         inst.flag || kind.all? ? set_if(kind.all? ? Cond::NE : Cond::E, dst) : masm.mov_imm(dst, 0_u64)
         return
       end
-      masm.mov_imm_keep_flags(dst, inst.flag ? 1_u64 : 0_u64)
+      if inst.flag
+        # Computed, so that it is right even if the branch was guessed wrong.
+        masm.setcc(Cond::E, dst)
+        masm.movzx(8, dst, dst)
+      else
+        masm.mov_imm_keep_flags(dst, 0_u64)
+      end
       masm.jcc(Cond::E, done)
       masm.mov(false, T0, value)
       masm.alu_imm(Alu::And, false, T0, 3)
@@ -1060,7 +1140,9 @@ module Awsm::JIT
         set_if(Cond::NE, dst)
       else
         masm.jcc(Cond::NE, no)
-        masm.load(true, T0, Mem.new(value))
+        masm.mov(true, T0, value)
+        guard(T0, Cond::NE, T1)
+        masm.load(true, T0, Mem.new(T0))
         compared = masm.label
         if kind.struct? || kind.array?
           expected = kind.struct? ? ObjectKind::Struct : ObjectKind::Array

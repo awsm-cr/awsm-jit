@@ -49,6 +49,10 @@ module Awsm::JIT
       Trap
       # Traps with `code` if `a` is zero.
       TrapUnless
+      # dst = comparison `code` of `c` and `aux` holds ? a : 0. `flag` inverts.
+      # Follows a branch that already decided that it holds, for when the processor
+      # guessed wrong.
+      Guard
 
       # dst = a
       Move
@@ -133,6 +137,16 @@ module Awsm::JIT
           false
         end
       end
+
+      # Whether `a` is an address in memory `aux`.
+      def memory_access? : Bool
+        case self
+        when .load?, .store?, .load_lane?, .store_lane?, .atomic_load?, .atomic_store?, .atomic_modify?
+          true
+        else
+          false
+        end
+      end
     end
 
     # One instruction. Which fields matter depends on the `Op`.
@@ -155,8 +169,8 @@ module Awsm::JIT
         yield a if a >= 0
         yield b if b >= 0
         yield c if c >= 0
-        # The right operand of the comparison that decides a `Select`.
-        yield aux if op.select? && aux >= 0
+        # The right operand of the comparison that decides a `Select` or `Guard`.
+        yield aux if (op.select? || op.guard?) && aux >= 0
       end
 
       def reads?(register : Int32) : Bool

@@ -83,6 +83,7 @@ module Awsm::JIT
         masm.ldr(T1, T0, offsetof(Abi::Function, @instance).to_i64)
         masm.cmp(true, T1, INSTANCE)
         masm.b_cond(Asm::AArch64::Cond::NE, other)
+        masm.csel(true, T0, T0, Asm::AArch64::ZR, Asm::AArch64::Cond::EQ) if Asm::Speculation::GUARDED
         masm.ldr(T1, T0, offsetof(Abi::Function, @code).to_i64)
         masm.br(T1)
         masm.bind(other)
@@ -319,6 +320,10 @@ module Awsm::JIT
         other, adapted = masm.label, masm.label
         masm.alu(Alu::Cmp, true, INSTANCE, Mem.new(T0, offsetof(Abi::Function, @instance)))
         masm.jcc(Cond::NE, other)
+        if Asm::Speculation::GUARDED
+          masm.mov_imm_keep_flags(T1, 0_u64)
+          masm.cmov(Cond::NE, true, T0, T1)
+        end
         masm.jmp_indirect(Mem.new(T0, offsetof(Abi::Function, @code)))
         masm.bind(other)
         # Returning restores the caller's instance. If this frame was itself

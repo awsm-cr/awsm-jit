@@ -131,6 +131,8 @@ module Awsm::JIT
     private abstract def invert(test : Test) : Test
     private abstract def set_if(test : Test, dst : UInt32) : Nil
     private abstract def select_if(reg_class : IR::RegClass, test : Test, dst : UInt32, a : UInt32, b : UInt32) : Nil
+    # dst = the test holds ? a : 0
+    private abstract def keep_if(test : Test, dst : UInt32, a : UInt32) : Nil
     private abstract def numeric(code : UInt32, dst : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Nil
     private abstract def vector(inst : IR::Inst, dst : UInt32) : Nil
     private abstract def shuffle(inst : IR::Inst, dst : UInt32) : Nil
@@ -263,6 +265,42 @@ module Awsm::JIT
       masm.bind(resume)
     end
 
+    # Whether checks are followed by something that makes the address harmless in
+    # case the processor guessed the result of the check wrong.
+    private GUARDED = Asm::Speculation::GUARDED
+
+    # Instructions to look at for another access that a check helps.
+    private LOOKAHEAD = 32
+
+    # Whether the check of *inst* should clear the register with the address, so
+    # that following accesses need no check of their own. Otherwise a copy is
+    # cleared, because later computations would have to wait for the check.
+    private def shared_check?(inst : IR::Inst, ending : UInt64) : Bool
+      return false if @locations[inst.a] < 0
+      insts = @function.insts
+      (@index + 1).upto(Math.min(@index + LOOKAHEAD, insts.size - 1)) do |i|
+        other = insts[i]
+        return false if other.op.label? || other.op.catch?
+        return true if other.op.memory_access? && other.a == inst.a && other.aux == inst.aux && other.imm < ending
+        return false if other.dst == inst.a
+      end
+      false
+    end
+
+    # Notes that *size* bytes from the address of *inst* are in bounds, and that
+    # its register is cleared otherwise. The copy in its slot is not.
+    private def remember_check(inst : IR::Inst, size : UInt64) : Nil
+      @checked[inst.a] = Checked.new(inst.aux, size)
+      @clean.delete(inst.a)
+    end
+
+    # Whether a memory always has at least *size* bytes.
+    private def always_present?(memory : Int32, size : UInt64) : Bool
+      (size - 1) // WASM_PAGE < @mod.memories[memory].limits.min
+    end
+
+    private WASM_PAGE = 65536_u64
+
     # Whether *size* bytes from the address in *register* are in bounds because
     # an earlier access was.
     private def checked?(register : Int32, memory : Int32, size : UInt64) : Bool
@@ -332,6 +370,11 @@ module Awsm::JIT
       in .trap_unless?
         test = compare(EQZ, use(inst.a, 0), nil, 0_u64)
         emit_jump_if(test, trap_label(inst.code))
+      in .guard?
+        value = use(inst.a, 2)
+        test = compare(inst.code, inst.c, inst.aux, inst.imm)
+        test = invert(test) if inst.flag
+        define(inst.dst, 2) { |dst| keep_if(test, dst, value) }
       in .move?
         translate_move(inst)
       in .const?

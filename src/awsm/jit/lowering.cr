@@ -502,14 +502,26 @@ module Awsm::JIT
         flag: condition.inverted, aux: label)
     end
 
-    # Leaves for *block* when *condition* holds.
-    private def conditional_branch(condition : Condition, block : Block) : Nil
-      if (label = block.label) && plain_branch?(block)
+    # Clears the reference in *register* if *condition* does not hold. Belongs
+    # where it is known to hold, after a branch that gives the reference another
+    # type: without this, a processor that guessed the branch wrong would use it
+    # as something that it is not.
+    private def guard(register : Int32, condition : Condition) : Nil
+      return unless Asm::Speculation::GUARDED
+      emit(IR::Op::Guard, dst: register, a: register, c: condition.a, aux: condition.b, code: condition.code,
+        imm: condition.imm, flag: condition.inverted)
+    end
+
+    # Leaves for *block* when *condition* holds. That gives the reference in
+    # register *guarded* another type.
+    private def conditional_branch(condition : Condition, block : Block, guarded : Int32? = nil) : Nil
+      if guarded.nil? && (label = block.label) && plain_branch?(block)
         block.branched = true
         branch_when(condition, label)
       else
         skip = new_label
         branch_when(condition.invert, skip)
+        guard(guarded, condition) if guarded
         branch(block)
         place_label(skip)
       end
@@ -662,7 +674,9 @@ module Awsm::JIT
           @top -= 2
           emit(IR::Op::FieldGet, dst: actual, a: exception, imm: 8_u64, code: Storage::B64.value)
           emit(IR::Op::TagRef, dst: expected, aux: tag.to_i32)
-          branch_when(Condition.new(AST::Opcode::I64Ne.value.to_u32, actual, expected, 0_u64, false), following)
+          matches = Condition.new(AST::Opcode::I64Eq.value.to_u32, actual, expected, 0_u64, false)
+          branch_when(matches.invert, following)
+          guard(exception, matches)
         end
         depth = @stack.size
         top = @top
@@ -1113,6 +1127,7 @@ module Awsm::JIT
         @top = operand.slot
         type_test(value, inst.ref_type, matches)
         emit(IR::Op::TrapUnless, a: matches, code: TrapCode::CastFailure.value)
+        guard(value, Condition.new(EQZ, matches, IR::NONE, 0_u64, true))
         restore(operand, value)
       end
     end
@@ -1125,8 +1140,13 @@ module Awsm::JIT
       reserve(1)
       @top -= 1
       type_test(value, inst.target_type, matches)
-      condition = Condition.new(EQZ, matches, IR::NONE, 0_u64, inst.gc_opcode.br_on_cast?)
-      conditional_branch(condition, block_at(inst.label_idx))
+      passes = Condition.new(EQZ, matches, IR::NONE, 0_u64, true)
+      if inst.gc_opcode.br_on_cast?
+        conditional_branch(passes, block_at(inst.label_idx), guarded: value)
+      else
+        conditional_branch(passes.invert, block_at(inst.label_idx))
+        guard(value, passes)
+      end
     end
 
     private def type_test(value : Int32, type : Types::RefType, dst : Int32) : Nil

@@ -6,7 +6,8 @@ module Awsm::JIT
   # must allocate it where the garbage collector scans it.
   lib Abi
     # Runtime type of a heap object. Followed in memory by pointers to the
-    # types from the root of its hierarchy down to itself, `depth + 1` in all.
+    # types from the root of its hierarchy down to itself, `depth + 1` in all,
+    # and by null pointers if these are fewer than `MIN_ANCESTORS`.
     struct TypeInfo
       kind : UInt32
       depth : UInt32
@@ -93,6 +94,10 @@ module Awsm::JIT
       owner : Void*
     end
   end
+
+  # Entries in the list of ancestors that every `Abi::TypeInfo` has. Generated
+  # code reads that many without looking at the depth.
+  MIN_ANCESTORS = 8
 
   # Kind of a heap object, stored in `Abi::TypeInfo`.
   enum ObjectKind : UInt32
