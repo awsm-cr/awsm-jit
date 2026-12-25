@@ -13,7 +13,7 @@ This is the compiler behind [`awsm-runtime`](https://github.com/awsm-cr/awsm-run
 - Counts instructions only if asked to. Otherwise no code for it is generated.
 - Lets other fibers run during long computations.
 - Counts the work of compiling for an `Awsm::WorkLimit`, which can also stop it. Functions that would take quadratic time to allocate registers for do without them.
-- Checks bounds explicitly. No signal handlers, no C.
+- Leaves most bounds checks of memories to the processor, and turns the signals `SEGV` and `BUS` that come from them into traps. [See below](#signals). No C.
 - Keeps processors that run ahead of a check from using what it rejects. `-Dawsm_no_speculation_guards` turns that off. See [what this covers](https://github.com/awsm-cr/awsm/blob/main/SECURITY.md#side-channels).
 
 CI runs the [official testsuite](https://github.com/awsm-cr/awsm/tree/main/conformance) with every change, on both architectures and with each tier.
@@ -46,6 +46,12 @@ puts code.code.hexstring
 ```
 
 Any host can generate code for either architecture. [ARCHITECTURE.md](ARCHITECTURE.md) explains the design.
+
+## Signals
+
+The first module that is compiled installs a handler for `SEGV` and `BUS` in the whole process. It deals with faults that generated code causes in its own memory, and passes all others to the handler that was there before, so Crystal still reports invalid memory accesses.
+
+If your program or a library handles these signals too, install that handler first, or have it pass on what it does not know. Otherwise compile with `-Dawsm_explicit_bounds_checks`: then code compares every address with the size of the memory, which makes it somewhat slower, and no signal is touched. A debugger may stop at these signals. Tell it to pass them on.
 
 ## License
 

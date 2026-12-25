@@ -11,9 +11,23 @@ There is no interpreter. Everything the generated code cannot do inline is a cal
 The IR is the same for both tiers; they differ in where values live.
 
 - **Baseline** keeps every value in its stack slot. Compiling is a single pass.
-- **Optimized** runs `Allocation` first, which gives values machine registers, weighted by loop depth.
+- **Optimized** runs `Allocation` first, which gives values machine registers.
 
 `Tier::Automatic` optimizes functions with loops when they are first called, since they may never return, and others after 1000 calls. Functions compile when they are first called. Constant expressions are functions too.
+
+## Allocation
+
+A value keeps one location for its whole life: a register, or its slot. Values choose in the order of how much they are used, weighted by loop depth, for the time they take up a register. So a short-lived value in an inner loop comes before one that is needed throughout the function. Values whose lives do not overlap can share a register.
+
+On x86-64, which has few registers, instructions use values in slots directly as operands in memory. Shifts and divisions want `rcx` and `rdx`, which are ordinary registers otherwise.
+
+## What takes the place of slower instructions
+
+- **Division by constants** becomes a multiplication and shifts (`Division`), for 32 and 64 bits, with and without sign.
+- **Float and vector constants** are loaded from a pool that follows the code of the function, unless a move or two can make them.
+- **Shuffles** that only use one of their vectors take one table lookup.
+- **Indirect calls** compare type and instance of the function together, with one branch.
+- **Functions and loops** begin at addresses that suit the processor's decoder.
 
 ## Frames
 
@@ -30,7 +44,9 @@ Each call checks that the frame of the callee fits. Frames have a minimum size, 
 | frame | x21 | r13 |
 | base of memory 0 | x22 | r12 |
 | size of memory 0 | x23 | in the context |
-| quantum | x28 | in the context |
+| quantum | x28 | in the context, or a spare register |
+
+Optimized x86-64 code with loops keeps the quantum in a register if `Allocation` leaves one, and writes it back around calls.
 
 No other register survives a call. `Allocation#across` lists, for each call, exactly the registers whose values are needed afterwards; only those are saved.
 
@@ -42,9 +58,23 @@ Generated code refers to neither instances nor absolute addresses. All instances
 
 References are single words: zero is null, odd words are `i31`, words that end in binary `10` are host references, and others are pointers. Value stacks, tables, globals and objects are visible to Crystal's garbage collector, which therefore also collects WebAssembly's objects.
 
+## Bounds of memory
+
+The processor checks most of them. Whoever creates a memory with 32-bit addresses reserves `RESERVED_MEMORY` bytes of address space from its base on, whatever its size and maximum are: 4 GiB for the address, and `RESERVED_OFFSETS` (32 MiB) for the offset and size of the access. What does not belong to the memory yet is inaccessible. Accesses to the first memory therefore have no check, and one that is out of bounds makes the system send `SIGSEGV` or `SIGBUS`.
+
+The handler (`Faults`) looks at two things: whether the instruction is generated code (`ExecutableRegion.include?`), and whether the address is in the reservation of the current memory. If so, it lets the thread continue at `Stub::Fault`, which is ordinary code again: it saves the registers and calls `Helper::Fault`, which finds the instruction in `CompiledFunction#accesses`, settles the quantum and raises the trap. The handler itself takes no locks and allocates nothing. All other faults go to the handler that was there before, which usually is Crystal's own.
+
+A store that is partly out of bounds must not write anything. Where the processor does not promise that, for more than one byte on AArch64 and more than eight on x86-64, the last byte is read first.
+
+These still compare the address with the size:
+
+- accesses to other memories than the first, memories with 64-bit addresses, and offsets of more than `RESERVED_OFFSETS`,
+- atomic instructions, and everything helpers do,
+- everything if a program is compiled with `-Dawsm_explicit_bounds_checks`, which installs no handler. `Faults::ENABLED` is part of the key of stored code.
+
 ## Shared memories
 
-Other threads can grow a shared memory at any time, so the known size of memory 0 may be out of date. It is only ever too small, because memories neither shrink nor move. Code therefore accepts an address below it as usual, and one above it only is out of bounds if it also is above the current size, which deferred code loads. The runtime makes pages accessible before it publishes the new size.
+Other threads can grow a shared memory at any time, so the known size of memory 0 may be out of date. It is only ever too small, because memories neither shrink nor move. Code that compares therefore accepts an address below it as usual, and one above it only is out of bounds if it also is above the current size, which deferred code loads. The runtime makes pages accessible before it publishes the new size.
 
 Atomic instructions check alignment, then bounds, and are sequentially consistent: `ldar`, `stlr` and loops of `ldaxr` and `stlxr` on AArch64, plain loads and locked instructions on x86-64. No pass removes or reorders them.
 
@@ -58,12 +88,10 @@ Every thread has a block with its values of the thread-local globals of a store,
 
 A processor may run past a check before it knows the outcome. What it could reach then must be harmless.
 
-**Memories with 32-bit addresses** need nothing but the bounds check for that. Whoever creates one reserves `RESERVED_MEMORY` bytes of address space from its base on, whatever its size and maximum are: 4 GiB for the address, and `RESERVED_OFFSETS` (32 MiB) for the offset and size of the access. All of it is the memory's own or inaccessible. Two things must stay true for this:
+**Memories with 32-bit addresses** need nothing more for that, because of the address space they reserve. All of it is the memory's own or inaccessible. Two things must stay true for this:
 
 - The base comes from the register for the first memory, or from what the instance knows about the memory, never from anything a guess could change.
 - The index is 32 bits wide in the instruction that computes the address (`uxtw` on `aarch64`), or in the one before it (`mov` of 32 bits on `x86_64`). Every 32-bit value in a register or slot has a high half of zeros, but the address does not rely on it, because a processor may also guess that a slot has the value it had before.
-
-The bounds check still decides what the program does. No signal is ever handled.
 
 **Everything else** that a check protects is made harmless without a branch, with `csel` or `cmov` right after the jump to the trap, while the flags are the same:
 
@@ -78,11 +106,11 @@ Barriers follow returns and indirect jumps, where they are never executed.
 
 ## Traps, exceptions and yielding
 
-Generated code checks addresses and operands explicitly and never relies on signals. A trap leaves all native frames at once by restoring the stack pointer that `Stub::Enter` saved.
+Generated code checks operands explicitly, and leaves only the [bounds of memory](#bounds-of-memory) to signals. A trap leaves all native frames at once by restoring the stack pointer that `Stub::Enter` saved.
 
 `try_table` costs nothing until something is thrown. `CompiledFunction#handlers` and `#sites` tell the runtime which handler covers the instruction that made a call, and it walks the frames to find one.
 
-Calls and loop iterations use up a quantum. When it is spent, the code calls back so that other fibers can run. With metering, every instruction uses it up, and the same check also enforces the limit. Without metering no counting code is generated.
+Calls and loop iterations use up a quantum. When it is spent, the code calls back so that other fibers can run. With metering, every instruction uses it up, and the same check also enforces the limit. Without metering no counting code is generated, and functions without loops and calls do not look at the quantum at all.
 
 ## Trust
 
