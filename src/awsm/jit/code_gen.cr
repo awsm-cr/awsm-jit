@@ -146,6 +146,11 @@ module Awsm::JIT
     private abstract def load_lane(inst : IR::Inst, address : UInt32, vector : UInt32, dst : UInt32) : Nil
     private abstract def store_lane(inst : IR::Inst, address : UInt32, vector : UInt32) : Nil
     private abstract def memory_size(memory : Int32, dst : UInt32) : Nil
+    # The address must be a multiple of the size of an atomic access.
+    private abstract def atomic_load(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+    private abstract def atomic_store(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
+    private abstract def atomic_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
+    private abstract def fence : Nil
     private abstract def table_get(inst : IR::Inst, index : UInt32, dst : UInt32) : Nil
     private abstract def table_set(inst : IR::Inst, index : UInt32, value : UInt32) : Nil
     private abstract def array_get(inst : IR::Inst, array : UInt32, index : UInt32, dst : UInt32) : Nil
@@ -361,6 +366,17 @@ module Awsm::JIT
         store_lane(inst, use(inst.a, 0), use(inst.b, 0))
       in .memory_size?
         define(inst.dst) { |dst| memory_size(inst.aux, dst) }
+      in .atomic_load?
+        address = use(inst.a, 0)
+        define(inst.dst, 1) { |dst| atomic_load(inst, address, dst) }
+      in .atomic_store?
+        atomic_store(inst, use(inst.a, 0), use(inst.b, 1))
+      in .atomic_modify?
+        address, operand = use(inst.a, 0), use(inst.b, 1)
+        replacement = use(inst.c, 2) if inst.c >= 0
+        define(inst.dst, 3) { |dst| atomic_modify(inst, address, operand, replacement, dst) }
+      in .fence?
+        fence
       in .global_get?
         define(inst.dst) { |dst| global(inst) { |cell, storage| load_field(storage, false, @registers[inst.dst].reg_class, dst, cell, 0) } }
       in .global_set?
@@ -438,6 +454,17 @@ module Awsm::JIT
     private def check_null(inst : IR::Inst, object : UInt32) : Nil
       return if inst.aux == 0
       emit_jump_if(compare(EQZ64, object, nil, 0_u64), trap_label(inst.aux.to_u32))
+    end
+
+    # Whether other threads may grow the memory, so that a copy of its size can be
+    # out of date. It is only ever too small, because memories never shrink.
+    private def shared?(memory : Int32) : Bool
+      @mod.memories[memory].shared?
+    end
+
+    # Base two logarithm of the size of an atomic access.
+    private def atomic_size(inst : IR::Inst) : Int32
+      AST::AtomicOpcode.new(inst.code).access_size.not_nil!.trailing_zeros_count.to_i32
     end
 
     private def global(inst : IR::Inst, & : UInt32, Storage ->) : Nil

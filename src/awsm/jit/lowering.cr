@@ -884,6 +884,36 @@ module Awsm::JIT
       end
     end
 
+    private def lower(inst : AST::AtomicFenceInstruction) : Nil
+      emit(IR::Op::Fence)
+    end
+
+    private def lower(inst : AST::AtomicMemInstruction) : Nil
+      memory = inst.memarg.mem_idx.to_i32
+      offset = inst.memarg.offset
+      wide = @mod.memories[memory].memory64?
+      opcode = inst.atomic_opcode
+      code = opcode.value
+      operation = opcode.operation
+      case operation
+      when .wait?, .notify?
+        push_constant(IR::RegClass::Int, offset)
+        kind, operands = operation.wait? ? {Helper::MemoryWait, 4} : {Helper::MemoryNotify, 3}
+        helper(kind, operands, [Types::ValueType::I32], pack(memory.to_u32, code))
+      when .load?
+        address = pop_register
+        emit(IR::Op::AtomicLoad, a: address, dst: push_int, imm: offset, aux: memory, code: code, flag: wide)
+      when .store?
+        value = pop_register
+        emit(IR::Op::AtomicStore, a: pop_register, b: value, imm: offset, aux: memory, code: code, flag: wide)
+      else
+        replacement = operation.cmpxchg? ? pop_register : IR::NONE
+        operand = pop_register
+        address = pop_register
+        emit(IR::Op::AtomicModify, a: address, b: operand, c: replacement, dst: push_int, imm: offset, aux: memory, code: code, flag: wide)
+      end
+    end
+
     private def lower(inst : AST::MemorySizeGrowInstruction) : Nil
       if inst.opcode.memory_size?
         emit(IR::Op::MemorySize, dst: push_int, aux: inst.mem_idx.to_i32)

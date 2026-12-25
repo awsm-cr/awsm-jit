@@ -888,11 +888,29 @@ module Awsm::JIT
       end
       size_at = inst.aux == 0 ? context(offsetof(Abi::Context, @memory_size)) : Mem.new(T1, offsetof(Abi::Memory, @size))
       masm.alu(Alu::Cmp, true, T0, size_at)
-      jump_if(Cond::A, out_of_bounds)
+      inst.aux == 0 && shared?(0) ? check_grown(size_at, out_of_bounds) : jump_if(Cond::A, out_of_bounds)
       masm.load(true, T1, Mem.new(T1)) if inst.aux != 0
       @checked[inst.a] = Checked.new(inst.aux, ending) if inst.imm <= UInt32::MAX
       return Mem.new(base, inst.imm.to_i32, address) if inst.imm <= Int32::MAX
       Mem.new(base, -size, T0)
+    end
+
+    # Goes to *out_of_bounds* if T0 is above the current size of the first memory,
+    # after it was compared with the last known one at *known*.
+    private def check_grown(known : Mem, out_of_bounds : Asm::Label) : Nil
+      defer do |slow, resume|
+        jump_if(Cond::A, slow)
+        @deferred << -> do
+          masm.bind(slow)
+          load_instance(T1, @layout.memories)
+          masm.load(true, T1, Mem.new(T1, offsetof(Abi::Memory, @size)))
+          masm.store(true, known, T1)
+          masm.alu(Alu::Cmp, true, T0, T1)
+          jump_if(Cond::A, out_of_bounds)
+          masm.jmp(resume)
+          nil
+        end
+      end
     end
 
     # Storage, class and signedness of the loads, from `i32.load` on, followed
@@ -969,7 +987,7 @@ module Awsm::JIT
     end
 
     private def memory_size(memory : Int32, dst : UInt32) : Nil
-      if memory == 0
+      if memory == 0 && !shared?(0)
         masm.load(true, dst, context(offsetof(Abi::Context, @memory_size)))
       else
         load_instance(dst, @layout.memories + memory * 8)

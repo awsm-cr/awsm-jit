@@ -76,6 +76,13 @@ module Awsm::JIT
       LoadLane
       StoreLane
       MemorySize
+      # Atomic versions of these, for the `AST::AtomicOpcode` `code`.
+      AtomicLoad
+      AtomicStore
+      # dst = what was at a + imm, where the result of combining it with b is
+      # stored. For a compare and exchange, that is c if it was b.
+      AtomicModify
+      Fence
 
       GlobalGet
       GlobalSet
@@ -119,7 +126,8 @@ module Awsm::JIT
       # operands, so that they must not share a register.
       def early_result? : Bool
         case self
-        when .vector?, .shuffle?, .select?, .load_lane?, .table_get?, .array_get?, .type_test?
+        when .vector?, .shuffle?, .select?, .load_lane?, .table_get?, .array_get?, .type_test?,
+             .atomic_modify?
           true
         else
           false

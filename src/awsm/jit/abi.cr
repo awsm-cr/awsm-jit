@@ -43,7 +43,8 @@ module Awsm::JIT
       tag : Void*
     end
 
-    # Bounds of a linear memory. The base never changes.
+    # Bounds of a linear memory. The base never changes, and the size only
+    # grows. Other threads may do that at any time if the memory is shared.
     struct Memory
       base : UInt8*
       # Size in bytes.
@@ -135,10 +136,12 @@ module Awsm::JIT
     ArrayInitElem
     Throw
     ThrowRef
+    MemoryWait
+    MemoryNotify
 
     # Whether linear memory may have a different size afterwards.
     def resizes_memory? : Bool
-      memory_grow?
+      memory_grow? || memory_wait?
     end
   end
 
@@ -187,6 +190,8 @@ module Awsm::JIT
     NullExceptionReference
     ArrayOutOfBounds
     CastFailure
+    UnalignedAtomic
+    UnsharedWait
   end
 
   # Offsets of the per-module arrays that follow `Abi::Instance`.

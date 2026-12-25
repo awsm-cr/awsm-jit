@@ -735,14 +735,38 @@ module Awsm::JIT
         masm.ldr(15, T1, offsetof(Abi::Memory, @size).to_i64)
         masm.cmp(true, T0, 15)
         masm.ldr(T1, T1)
+        emit_jump_if(Test.new(Cond::HI.value), out_of_bounds)
       else
         masm.cmp(true, T0, limit)
+        shared?(0) ? check_grown(out_of_bounds) : emit_jump_if(Test.new(Cond::HI.value), out_of_bounds)
       end
-      emit_jump_if(Test.new(Cond::HI.value), out_of_bounds)
       @checked[inst.a] = Checked.new(inst.aux, ending) if inst.imm <= UInt32::MAX
       return Address.new(base, address, 0_i64) if inst.imm == 0
       masm.add(true, T0, T0, base)
       Address.new(T0, nil, -size.to_i64)
+    end
+
+    # Goes to *out_of_bounds* if T0 is above the current size of the first memory,
+    # after it was compared with the last known one.
+    private def check_grown(out_of_bounds : Asm::Label) : Nil
+      defer do |slow, resume|
+        emit_jump_if(Test.new(Cond::HI.value), slow)
+        @deferred << -> do
+          masm.bind(slow)
+          load_shared_size(0, MEMORY_SIZE, T1)
+          masm.cmp(true, T0, MEMORY_SIZE)
+          emit_jump_if(Test.new(Cond::HI.value), out_of_bounds)
+          emit_jump(resume)
+          nil
+        end
+      end
+    end
+
+    # dst = size in bytes that a thread sees which knows of the last growth.
+    private def load_shared_size(memory : Int32, dst : UInt32, temporary : UInt32) : Nil
+      load_instance(temporary, @layout.memories + memory * 8)
+      masm.add_imm(true, temporary, temporary, offsetof(Abi::Memory, @size).to_u64)
+      masm.ldar(3, dst, temporary)
     end
 
     private def at(address : Address, size : Int32, opc : UInt32, register : UInt32, fp : Bool = false) : Nil
@@ -818,7 +842,10 @@ module Awsm::JIT
 
     private def memory_size(memory : Int32, dst : UInt32) : Nil
       size = MEMORY_SIZE
-      if memory != 0
+      if shared?(memory)
+        load_shared_size(memory, T0, T0)
+        size = T0
+      elsif memory != 0
         load_instance(T0, @layout.memories + memory * 8)
         masm.ldr(T0, T0, offsetof(Abi::Memory, @size).to_i64)
         size = T0
