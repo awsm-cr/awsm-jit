@@ -7,6 +7,7 @@ Compiles WebAssembly 3.0 to machine code for AArch64 and x86-64, in pure Crystal
 This is the compiler behind [`awsm-runtime`](https://github.com/awsm-cr/awsm-runtime), which provides what compiled code needs to run. Use that shard, or [`awsm`](https://github.com/awsm-cr/awsm), to run WebAssembly. Use this one to look at or store machine code.
 
 - Compiles **every instruction** of WebAssembly 3.0, including SIMD, garbage collection, exceptions, tail calls, multiple memories and 64-bit addresses. There is no interpreter to fall back to.
+- Compiles the atomic instructions of the threads proposal to sequentially consistent machine instructions. On AArch64 these are exclusive loads and stores, which every processor has.
 - Has two tiers: baseline code for functions that run rarely, and code with register allocation for those that contain loops or run often.
 - Counts instructions only if asked to. Otherwise no code for it is generated.
 - Lets other fibers run during long computations.

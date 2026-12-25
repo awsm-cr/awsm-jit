@@ -42,6 +42,12 @@ Generated code refers to neither instances nor absolute addresses. All instances
 
 References are single words: zero is null, odd words are `i31`, words that end in binary `10` are host references, and others are pointers. Value stacks, tables, globals and objects are visible to Crystal's garbage collector, which therefore also collects WebAssembly's objects.
 
+## Shared memories
+
+Other threads can grow a shared memory at any time, so the known size of memory 0 may be out of date. It is only ever too small, because memories neither shrink nor move. Code therefore accepts an address below it as usual, and one above it only is out of bounds if it also is above the current size, which deferred code loads. The runtime makes pages accessible before it publishes the new size.
+
+Atomic instructions check alignment, then bounds, and are sequentially consistent: `ldar`, `stlr` and loops of `ldaxr` and `stlxr` on AArch64, plain loads and locked instructions on x86-64. No pass removes or reorders them.
+
 ## Traps, exceptions and yielding
 
 Generated code checks addresses and operands explicitly and never relies on signals. A trap leaves all native frames at once by restoring the stack pointer that `Stub::Enter` saved.
