@@ -1,4 +1,5 @@
 require "c/signal"
+require "sync/rw_lock"
 require "./abi"
 
 module Awsm::JIT
@@ -37,7 +38,7 @@ module Awsm::JIT
 
     # Address of `Stub::Fault`, or zero before `install`.
     @@stub = 0_u64
-    @@lock = Mutex.new
+    @@lock = Sync::RWLock.new
     # What handled these signals before: `SEGV` first, then `BUS`.
     @@previous = Pointer(LibC::Sigaction).null
 
@@ -46,7 +47,7 @@ module Awsm::JIT
     def self.install(stub : Void*) : Nil
       {% if flag?(:darwin) || flag?(:linux) %}
         return unless ENABLED
-        @@lock.synchronize { install_once(stub) if @@stub == 0 }
+        @@lock.write { install_once(stub) if @@stub == 0 }
       {% end %}
     end
 
