@@ -212,10 +212,28 @@ module Awsm::JIT
       return if @function.handlers.empty?
       size = @function.insts.max_of(&.position) + 1
       labels = Array.new(size, -1)
-      @function.handlers.reverse_each do |handler|
-        handler.from.upto(Math.min(handler.to, size) - 1) { |i| labels[i] = handler.label }
+      # The next position without a label. Skipping what inner handlers cover
+      # keeps deep nesting from taking quadratic time.
+      following = Array.new(size + 1, &.itself)
+      @function.handlers.each do |handler|
+        to = Math.min(handler.to, size.to_u32).to_i32
+        i = unlabeled(following, Math.min(handler.from, size.to_u32).to_i32)
+        while i < to
+          labels[i] = handler.label
+          following[i] = i + 1
+          i = unlabeled(following, i + 1)
+        end
       end
       labels
+    end
+
+    # Follows the links from *i* to the end, and shortens them.
+    private def unlabeled(following : Array(Int32), i : Int32) : Int32
+      until following[i] == i
+        following[i] = following[following[i]]
+        i = following[i]
+      end
+      i
     end
 
     # Finds the values live at the start of each block, or nil if there are too

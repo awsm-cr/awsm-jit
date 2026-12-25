@@ -86,12 +86,24 @@ module Awsm::JIT
     # uses native stack, so it must also use some of the bounded value stack.
     MIN_FRAME = 4
 
+    # Instructions and registers a function may have, which bounds the memory
+    # that compiling it takes.
+    private MAX_SIZE = 2_000_000
+
+    # Generated instructions that one unit of metered work pays for, at most.
+    private MAX_WORK = 16
+
+    # Stack entries that may mirror a local while others are assigned.
+    private MAX_MIRRORS = 64
+
     @types : Types::ResolvedTypes
 
     protected def initialize(@mod : ModuleInfo, index : UInt32, @metered : Bool)
       @types = @mod.types
       @function = IR::Function.new(index)
       @stack = [] of Operand
+      # Entries of the stack below this one mirror no local.
+      @detached = 0
       @blocks = [] of Block
       # First free slot of the frame.
       @top = 0
@@ -127,6 +139,7 @@ module Awsm::JIT
     # :section: Emitting
 
     private def emit(op : IR::Op, **fields) : Nil
+      too_large if @function.insts.size >= MAX_SIZE
       @function.insts << IR::Inst.new(op, **fields, position: @position)
     end
 
@@ -135,7 +148,12 @@ module Awsm::JIT
       @function.frame_size = @top if @top > @function.frame_size
     end
 
+    private def too_large : NoReturn
+      raise CompilationError.new("Function is too large to compile")
+    end
+
     private def new_register(reg_class : IR::RegClass, slot : Int32) : Int32
+      too_large if @function.registers.size >= MAX_SIZE
       @function.registers << IR::Register.new(reg_class, slot)
       @function.registers.size - 1
     end
@@ -156,8 +174,12 @@ module Awsm::JIT
       emit(IR::Op::Charge, imm: cost)
     end
 
+    # An instruction can stand for much work, such as a call with a thousand
+    # arguments, so the code that was generated sets a lower bound.
     private def finish_charge : Nil
-      @function.insts[@charge] = @function.insts[@charge].copy_with(imm: @cost)
+      cost = @cost
+      cost = Math.max(cost, ((@function.insts.size - @charge) // MAX_WORK).to_u64) if @metered
+      @function.insts[@charge] = @function.insts[@charge].copy_with(imm: cost)
     end
 
     # Starts a segment that only matters when every instruction is paid for.
@@ -201,6 +223,7 @@ module Awsm::JIT
 
     private def pop : Operand
       operand = @stack.pop
+      @detached = @stack.size if @detached > @stack.size
       @top = operand.slot
       operand
     end
@@ -242,13 +265,14 @@ module Awsm::JIT
 
     # Gives stack entries from *from* on that mirror a local their own copy.
     private def detach_locals(from : Int32, local : Int32? = nil) : Nil
-      from.upto(@stack.size - 1) do |i|
+      Math.max(from, @detached).upto(@stack.size - 1) do |i|
         operand = @stack[i]
         next unless operand.local? && (local.nil? || operand.register == local)
         register = new_register(operand.reg_class, operand.slot)
         copy(register, operand)
         @stack[i] = Operand.new(Operand::Kind::Temporary, operand.reg_class, operand.slot, register)
       end
+      @detached = @stack.size if local.nil? && from <= @detached
     end
 
     # Pops *count* operands, leaving them in their slots, and returns the slot
@@ -380,8 +404,13 @@ module Awsm::JIT
 
     # Drops everything the block left on the stack, including its parameters.
     private def reset_stack(block : Block) : Nil
-      @stack.truncate(0, block.height)
+      truncate_stack(block.height)
       @top = block.base
+    end
+
+    private def truncate_stack(size : Int32) : Nil
+      @stack.truncate(0, size)
+      @detached = size if @detached > size
     end
 
     private def block_at(label : UInt32) : Block
@@ -425,10 +454,12 @@ module Awsm::JIT
     private def emit_return : Nil
       types = @blocks.first.types
       values = @stack.last(types.size)
+      detached = @detached
       spill_to_frame_start(types)
       emit(IR::Op::Return)
       # Spilling may have changed them, but only on the way out.
       values.each_with_index { |value, i| @stack[@stack.size - values.size + i] = value }
+      @detached = detached
     end
 
     private def stop : Nil
@@ -647,7 +678,7 @@ module Awsm::JIT
           emit(IR::Op::Move, dst: push_int, a: exception)
         end
         branch(block_at(clause.label_idx))
-        @stack.truncate(0, depth)
+        truncate_stack(depth)
         @top = top
         return unless following
         place_label(following)
@@ -738,7 +769,9 @@ module Awsm::JIT
     private def set_local(index : Int32, operand : Operand) : Nil
       return if operand.local? && operand.register == index
       # Entries below the innermost block were detached when it was entered.
-      from = @blocks.last.height
+      from = Math.max(@blocks.last.height, @detached)
+      # Looking at many entries for every instruction would take too long.
+      detach_locals(from) if @stack.size - from > MAX_MIRRORS
       if from.upto(@stack.size - 1).any? { |i| @stack[i].local? && @stack[i].register == index }
         detach_locals(from, index)
         copy(index, operand)
