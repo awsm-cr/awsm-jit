@@ -39,6 +39,15 @@ module Awsm::JIT
     private FLOATS = (0_u32..9_u32).to_a
 
     @masm = Asm::X86_64.new
+    # Where the quantum is, if the function has loops and a register to spare.
+    # Counting in memory takes longer than a short loop otherwise would.
+    @quantum : UInt32?
+    # The offset after an instruction whose result decides the zero flag, its
+    # register, and whether it had 64 bits.
+    @zero_flag = {-1, 0_u32, false}
+    # Registers that an instruction with 32-bit operands wrote since the last label,
+    # so that their high halves are zero whatever the processor guesses.
+    @narrow = Set(Int32).new
 
     private getter masm
 
@@ -118,10 +127,37 @@ module Awsm::JIT
       scratch
     end
 
+    private def forget : Nil
+      super
+      @narrow.clear
+      @zero_flag = {-1, 0_u32, false}
+    end
+
+    private def restore_live : Nil
+      super
+      @narrow.clear
+    end
+
+    private def define(register : Int32, n : Int32 = 0, & : UInt32 ->) : Nil
+      super(register, n) { |dst| yield dst }
+      @narrow.delete(register)
+    end
+
+    # Notes that *inst* wrote its result with a 32-bit instruction.
+    private def note_narrow(inst : IR::Inst) : Nil
+      @narrow << inst.dst if @locations[inst.dst] >= 0
+    end
+
     private def translate(inst : IR::Inst) : Nil
       case inst.op
+      when .charge?
+        super
+        # Registers may come from slots now.
+        @narrow.clear
       when .numeric?
-        Numeric.comparison?(inst.code) || inst.b == IR::NONE ? super : translate_binary(inst)
+        return super if Numeric.comparison?(inst.code) || inst.b == IR::NONE
+        translate_binary(inst)
+        note_narrow(inst) if 0x6A <= inst.code <= 0x78
       when .select?
         return super unless @registers[inst.dst].reg_class.int?
         test = compare(inst.code, inst.c, inst.aux, inst.imm)
@@ -136,6 +172,7 @@ module Awsm::JIT
       when .load?
         address = use(inst.a, 0)
         define(inst.dst) { |dst| load_memory(inst, address, dst) }
+        note_narrow(inst) if {AST::Opcode::I32Load.value, AST::Opcode::I32Load8U.value, AST::Opcode::I32Load16U.value}.includes?(inst.code)
       when .store?
         address = use(inst.a, 0)
         return store_memory(inst, address, use(inst.b, 1)) unless late_value?(inst)
@@ -363,6 +400,7 @@ module Awsm::JIT
     # :section: Control flow
 
     private def emit_entry : Nil
+      @quantum = find_quantum
       masm.push(RBP)
       masm.mov(true, RBP, RSP)
       unless @function.handlers.empty?
@@ -383,7 +421,7 @@ module Awsm::JIT
           nil
         end
       end
-      return if @optimize
+      return load_quantum if @optimize
       countdown = @layout.function(@function.index) + offsetof(Abi::Function, @countdown)
       masm.alu_imm(Alu::Sub, false, Mem.new(INSTANCE, countdown), 1)
       defer do |slow, resume|
@@ -399,7 +437,25 @@ module Awsm::JIT
       end
     end
 
+    # Finds a register that no value and no instruction uses.
+    private def find_quantum : UInt32?
+      return unless @optimize && @function.has_loop?
+      used = 0_u32
+      @locations.each_with_index { |location, i| used |= 1_u32 << location if location >= 0 && @registers[i].reg_class.int? }
+      @function.insts.each { |inst| used |= taken_registers(inst) }
+      INTS.find { |register| used.bit(register) == 0 }
+    end
+
+    private def store_quantum : Nil
+      @quantum.try { |register| masm.store(true, context(offsetof(Abi::Context, @quantum)), register) }
+    end
+
+    private def load_quantum : Nil
+      @quantum.try { |register| masm.load(true, register, context(offsetof(Abi::Context, @quantum))) }
+    end
+
     private def emit_leave : Nil
+      store_quantum
       masm.mov(true, RSP, RBP) unless @function.handlers.empty?
       masm.pop(RBP)
     end
@@ -416,6 +472,7 @@ module Awsm::JIT
       masm.load(true, FRAME, Mem.new(RBP, -16))
       masm.load(true, INSTANCE, Mem.new(RBP, -8))
       X86_64.enter_memory(masm)
+      load_quantum
     end
 
     private def emit_jump(label : Asm::Label) : Nil
@@ -456,15 +513,26 @@ module Awsm::JIT
     end
 
     @raise : Asm::Label?
+    @raise_pending : Asm::Label?
 
     private def emit_trap(code : UInt32, position : UInt32) : Nil
       masm.mov_imm(T0, code.to_u64)
       masm.mov_imm(T1, position.to_u64)
-      masm.jmp(@raise ||= masm.label)
+      if code == TrapCode::Pending.value
+        masm.jmp(@raise_pending ||= masm.label)
+      else
+        masm.jmp(@raise ||= masm.label)
+      end
     end
 
     private def emit_traps_end : Nil
-      return unless label = @raise
+      return unless @raise || @raise_pending
+      @raise.try do |label|
+        masm.bind(label)
+        store_quantum
+      end
+      # What a helper left in the context is newer than the register.
+      label = @raise_pending || masm.label
       masm.bind(label)
       masm.lea_label(RAX, label)
       masm.load(true, RCX, context(offsetof(Abi::Context, @table)))
@@ -484,7 +552,7 @@ module Awsm::JIT
 
     private def charge(cost : UInt64, slow : Asm::Label) : Nil
       raise CompilationError.new("Function is too large to meter") if cost > Int32::MAX
-      masm.alu_imm(Alu::Sub, true, context(offsetof(Abi::Context, @quantum)), cost.to_i32)
+      masm.alu_imm(Alu::Sub, true, @quantum || context(offsetof(Abi::Context, @quantum)), cost.to_i32)
       masm.jcc(Cond::S, slow)
     end
 
@@ -601,6 +669,7 @@ module Awsm::JIT
     private def compare_ints(opcode : AST::Opcode, a : Asm::X86_64::Operand, b : Asm::X86_64::Operand?, imm : UInt64) : Test
       wide = opcode.value >= AST::Opcode::I64Eqz.value
       if opcode.i32_eqz? || opcode.i64_eqz?
+        return Test.new(Cond::E.value.to_u32) if a.is_a?(UInt32) && zero_flag?(a, wide)
         a.is_a?(Mem) ? masm.alu_imm(Alu::Cmp, wide, a, 0) : masm.test(wide, a, a)
         return Test.new(Cond::E.value.to_u32)
       end
@@ -619,6 +688,17 @@ module Awsm::JIT
       end
       first = wide ? AST::Opcode::I64Eq : AST::Opcode::I32Eq
       Test.new(CONDITIONS[opcode.value - first.value].value.to_u32)
+    end
+
+    # Notes that the last instruction left *register* in the zero flag.
+    private def note_zero_flag(register : UInt32, wide : Bool) : Nil
+      @zero_flag = {masm.offset, register, wide}
+    end
+
+    # Whether the zero flag tells if *register* is zero.
+    private def zero_flag?(register : UInt32, wide : Bool) : Bool
+      offset, written, all = @zero_flag
+      offset == masm.offset && written == register && (wide || !all)
     end
 
     private CONDITIONS = [Cond::E, Cond::NE, Cond::L, Cond::B, Cond::G, Cond::A, Cond::LE, Cond::BE, Cond::GE, Cond::AE]
@@ -736,6 +816,19 @@ module Awsm::JIT
 
     # *op* counts from `add` in the order of the opcodes.
     private def int_binary(wide : Bool, op : UInt32, dst : UInt32, a : UInt32, b : Asm::X86_64::Operand?, imm : UInt64) : Nil
+      start = masm.offset
+      emit_int_binary(wide, op, dst, a, b, imm)
+      return unless masm.offset > start
+      sets_flags = case op
+                   when 0       then b ? dst == a || dst == b || b.is_a?(Mem) : dst == a
+                   when 1       then b ? dst != b : dst == a
+                   when 7, 8, 9 then true
+                   else              false
+                   end
+      note_zero_flag(dst, wide) if sets_flags
+    end
+
+    private def emit_int_binary(wide : Bool, op : UInt32, dst : UInt32, a : UInt32, b : Asm::X86_64::Operand?, imm : UInt64) : Nil
       return if b.nil? && int_constant(wide, op, dst, a, imm)
       constant = b.nil?
       unless b
@@ -1089,7 +1182,7 @@ module Awsm::JIT
           load_instance(T1, @layout.memories + inst.aux * 8)
           masm.load(true, T1, Mem.new(T1))
         end
-        return reserved_address(base, address, inst.imm) if reserved?(inst.aux, ending)
+        return reserved_address(inst.a, base, address, inst.imm) if reserved?(inst.aux, ending)
         return present_address(base, address, inst.imm)
       end
 
@@ -1117,7 +1210,7 @@ module Awsm::JIT
       masm.load(true, T1, Mem.new(T1)) if inst.aux != 0
       if reserved?(inst.aux, ending)
         @checked[inst.a] = Checked.new(inst.aux, ending)
-        reserved_address(base, address, inst.imm)
+        reserved_address(inst.a, base, address, inst.imm)
       elsif !GUARDED
         remember_check(inst, ending) if inst.imm <= UInt32::MAX
         inst.imm <= Int32::MAX ? Mem.new(base, inst.imm.to_i32, address) : Mem.new(base, -size, T0)
@@ -1143,7 +1236,9 @@ module Awsm::JIT
     # Where something in the reserved space of a memory is. The high half of a
     # 32-bit *index* is zero, but it is cleared here all the same: a processor may
     # guess that a slot still has the 64-bit value from before.
-    private def reserved_address(base : UInt32, index : UInt32, offset : UInt64) : Mem
+    # Not if the instruction that computed it has just done that.
+    private def reserved_address(register : Int32, base : UInt32, index : UInt32, offset : UInt64) : Mem
+      return Mem.new(base, offset.to_i32, index) if @narrow.includes?(register)
       masm.mov(false, T0, index)
       Mem.new(base, offset.to_i32, T0)
     end

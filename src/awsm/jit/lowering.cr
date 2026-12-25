@@ -521,23 +521,37 @@ module Awsm::JIT
     # where it is known to hold, after a branch that gives the reference another
     # type: without this, a processor that guessed the branch wrong would use it
     # as something that it is not.
-    private def guard(register : Int32, condition : Condition) : Nil
+    private def guard(register : Int32, condition : Condition, into : Int32 = register) : Nil
       return unless Asm::Speculation::GUARDED
-      emit(IR::Op::Guard, dst: register, a: register, c: condition.a, aux: condition.b, code: condition.code,
+      emit(IR::Op::Guard, dst: into, a: register, c: condition.a, aux: condition.b, code: condition.code,
         imm: condition.imm, flag: condition.inverted)
     end
 
-    # Leaves for *block* when *condition* holds. That gives the reference in
-    # register *guarded* another type.
-    private def conditional_branch(condition : Condition, block : Block, guarded : Int32? = nil) : Nil
-      if guarded.nil? && (label = block.label) && plain_branch?(block)
+    # Does the same to the reference on top of the stack. A local keeps its value,
+    # and the stack gets a copy: if the local was cleared, a loop that casts it again
+    # would have to wait for the last time.
+    private def guard_top(condition : Condition) : Nil
+      return unless Asm::Speculation::GUARDED
+      operand = @stack.last
+      return guard(operand.register, condition) unless operand.local?
+      register = new_register(operand.reg_class, operand.slot)
+      guard(operand.register, condition, register)
+      @stack[-1] = Operand.new(Operand::Kind::Temporary, operand.reg_class, operand.slot, register)
+    end
+
+    # Leaves for *block* when *condition* holds. With *guarded*, that gives the
+    # reference on top of the stack another type.
+    private def conditional_branch(condition : Condition, block : Block, guarded : Bool = false) : Nil
+      if !guarded && (label = block.label) && plain_branch?(block)
         block.branched = true
         branch_when(condition, label)
       else
         skip = new_label
         branch_when(condition.invert, skip)
-        guard(guarded, condition) if guarded
+        operand = @stack.last?
+        guard_top(condition) if guarded
         branch(block)
+        @stack[-1] = operand if guarded && operand
         place_label(skip)
       end
       split_charge
@@ -1274,8 +1288,8 @@ module Awsm::JIT
         @top = operand.slot
         type_test(value, inst.ref_type, matches)
         emit(IR::Op::TrapUnless, a: matches, code: TrapCode::CastFailure.value)
-        guard(value, Condition.new(EQZ, matches, IR::NONE, 0_u64, true))
         restore(operand, value)
+        guard_top(Condition.new(EQZ, matches, IR::NONE, 0_u64, true))
       end
     end
 
@@ -1289,10 +1303,10 @@ module Awsm::JIT
       type_test(value, inst.target_type, matches)
       passes = Condition.new(EQZ, matches, IR::NONE, 0_u64, true)
       if inst.gc_opcode.br_on_cast?
-        conditional_branch(passes, block_at(inst.label_idx), guarded: value)
+        conditional_branch(passes, block_at(inst.label_idx), guarded: true)
       else
         conditional_branch(passes.invert, block_at(inst.label_idx))
-        guard(value, passes)
+        guard_top(passes)
       end
     end
 

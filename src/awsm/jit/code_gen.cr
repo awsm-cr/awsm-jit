@@ -198,6 +198,14 @@ module Awsm::JIT
     private abstract def charge(cost : UInt64, slow : Asm::Label) : Nil
     private abstract def call_stub(stub : Stub) : Nil
 
+    # Surround what looks at the quantum in the context, on architectures that only
+    # sometimes have it in a register.
+    private def store_quantum : Nil
+    end
+
+    private def load_quantum : Nil
+    end
+
     private abstract def masm
 
     # :section: Driver
@@ -270,8 +278,10 @@ module Awsm::JIT
     # Surrounds a call, which no register survives.
     private def around_call(& : ->) : Nil
       save_live
+      store_quantum
       yield
       restore_live
+      load_quantum
     end
 
     # Records that the instruction just emitted was a call.
@@ -658,8 +668,10 @@ module Awsm::JIT
         @deferred << -> do
           masm.bind(slow)
           dirty.each { |r| store_slot(@registers[r].reg_class, @locations[r].to_u32, slot_of(r)) }
+          store_quantum
           call_stub(Stub::Yield)
           record_site(inst.position)
+          load_quantum
           live.each { |r| load_slot(@registers[r].reg_class, @locations[r].to_u32, slot_of(r)) }
           emit_jump(resume)
           nil

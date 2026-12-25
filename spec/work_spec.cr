@@ -18,8 +18,8 @@ private def branches(locals : Int32, tables : Int32, labels : Int32) : String
 end
 
 private def registers(info : Awsm::JIT::ModuleInfo) : Int32
-  allocation = Awsm::JIT::Allocation.allocate(Awsm::JIT::Lowering.lower(info, 0_u32, false), [19_u32, 20_u32], [8_u32]) do
-    Awsm::JIT::Allocation::Constraint::None
+  allocation = Awsm::JIT::Allocation.allocate(Awsm::JIT::Lowering.lower(info, 0_u32, false), [19_u32, 20_u32], [8_u32], false) do
+    {Awsm::JIT::Allocation::Constraint::None, 0_u32}
   end
   allocation.assigned.count(&.>= 0)
 end
