@@ -65,8 +65,19 @@ module Awsm::JIT
       masm.yield_hint
     end
 
-    private def publish : Nil
-      masm.dmb_ishst
+    private def publish(reads : Bool) : Nil
+      reads ? masm.dmb_ish : masm.dmb_ishst
+    end
+
+    private def thread_local(global : Int32, dst : UInt32) : Nil
+      load_instance(dst, @layout.globals + global * 8)
+      masm.ldr(dst, dst, offsetof(Abi::Global, @low).to_i64)
+      masm.ldr(T0, CONTEXT, offsetof(Abi::Context, @thread_locals).to_i64)
+      masm.ldr(T1, T0, offsetof(Abi::ThreadLocals, @size).to_i64)
+      masm.ldr(T0, T0, offsetof(Abi::ThreadLocals, @base).to_i64)
+      masm.cmp(true, dst, T1)
+      masm.add(true, dst, dst, T0)
+      masm.csel(true, dst, dst, ZR, Cond::LO)
     end
 
     private def cell_address(inst : IR::Inst, a : UInt32?, b : UInt32?, dst : UInt32) : Nil

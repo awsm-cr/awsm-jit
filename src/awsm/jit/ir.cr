@@ -103,8 +103,11 @@ module Awsm::JIT
       # stored as `aux`.
       CellModify
       # Other threads see what was stored before this if they see an address that is
-      # stored after it.
+      # stored after it. With `flag`, neither does anything read before change.
       Publish
+      # dst = the address of the thread-local global `aux` of this thread, or zero if
+      # it has no room for it yet.
+      ThreadLocal
 
       GlobalGet
       GlobalSet

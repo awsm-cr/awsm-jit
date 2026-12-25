@@ -58,7 +58,21 @@ module Awsm::JIT
       size : UInt64
     end
 
-    # A global variable, or one of the 64-bit halves of a vector.
+    # The globals of one thread that every thread has its own of. Each takes the
+    # space of a `Global`.
+    struct ThreadLocals
+      base : UInt8*
+      # Size in bytes.
+      size : UInt64
+    end
+
+    # A managed wait queue. Who waits in it is known to the runtime only.
+    struct WaitQueueObject
+      type : TypeInfo*
+    end
+
+    # A global variable, or one of the 64-bit halves of a vector. The low half of a
+    # thread-local one is the offset of its value in `ThreadLocals`.
     struct Global
       low : UInt64
       high : UInt64
@@ -92,6 +106,9 @@ module Awsm::JIT
       # architectures without a register for it.
       memory_size : UInt64
       owner : Void*
+      # Those of the calling thread in the store. They may lack globals that this
+      # thread has not used yet, and then have to be enlarged.
+      thread_locals : ThreadLocals*
     end
   end
 
@@ -116,6 +133,7 @@ module Awsm::JIT
     Struct
     Array
     Exception
+    WaitQueue
   end
 
   # Runtime functions called by generated code.
@@ -159,15 +177,33 @@ module Awsm::JIT
     # neither.
     VectorGet = 38
     VectorSet
+    # Makes room for the thread-local global that is the immediate.
+    ThreadLocalNew
+    QueueNew
+    # Waits in a managed wait queue. The immediate consists of two indices and an
+    # `AST::WaitQueueOpcode`, see `Helper.pack_wait`.
+    QueueWait
+    QueueNotify
 
     # Size of `Abi::Context#table`.
     def self.table_size : Int32
-      VectorSet.value + 1
+      QueueNotify.value + 1
+    end
+
+    # The immediate of `QueueWait`.
+    def self.pack_wait(instruction : AST::WaitQueueInstruction) : UInt64
+      raise CompilationError.new("Field index is too large") if instruction.field_idx > 0xFF_FFFF
+      instruction.index.to_u64 | instruction.field_idx.to_u64 << 32 | instruction.wait_opcode.value.to_u64 << 56
+    end
+
+    # The opcode, the index and the index of the field in *immediate*.
+    def self.unpack_wait(immediate : UInt64) : {AST::WaitQueueOpcode, UInt32, UInt32}
+      {AST::WaitQueueOpcode.new((immediate >> 56).to_u32), immediate.to_u32!, (immediate >> 32).to_u32! & 0xFF_FFFF}
     end
 
     # Whether linear memory may have a different size afterwards.
     def resizes_memory? : Bool
-      memory_grow? || memory_wait?
+      memory_grow? || memory_wait? || queue_wait?
     end
   end
 

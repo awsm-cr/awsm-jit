@@ -8,7 +8,7 @@ This is the compiler behind [`awsm-runtime`](https://github.com/awsm-cr/awsm-run
 
 - Compiles **every instruction** of WebAssembly 3.0, including SIMD, garbage collection, exceptions, tail calls, multiple memories and 64-bit addresses. There is no interpreter to fall back to.
 - Compiles the atomic instructions of the threads proposal to sequentially consistent machine instructions. On AArch64 these are exclusive loads and stores, which every processor has.
-- Compiles the unfinished proposal shared-everything-threads the same way. Its atomic instructions are sequentially consistent whatever order they ask for.
+- Compiles the unfinished proposal shared-everything-threads the same way. Its atomic instructions are sequentially consistent whatever order they ask for, and those of the proposal for acquire-release atomics likewise.
 - Has two tiers: baseline code for functions that run rarely, and code with register allocation for those that contain loops or run often.
 - Counts instructions only if asked to. Otherwise no code for it is generated.
 - Lets other fibers run during long computations.

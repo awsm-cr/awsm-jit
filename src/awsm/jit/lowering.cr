@@ -790,14 +790,50 @@ module Awsm::JIT
         set_local(index, pop)
         push_local(index)
       when .global_get?
+        return get_thread_local(index) if thread_local?(index)
         return helper(Helper::VectorGet, 0, {Types::ValueType::V128}, index.to_u64) if locked_global?(index)
         emit(IR::Op::GlobalGet, dst: push(@mod.globals[index].value_type), aux: index)
       when .global_set?
+        return set_thread_local(index) if thread_local?(index)
         return helper(Helper::VectorSet, 1, imm: index.to_u64) if locked_global?(index)
         emit(IR::Op::GlobalSet, a: pop_register, aux: index)
       else
         unsupported(inst)
       end
+    end
+
+    private def thread_local?(index : Int32) : Bool
+      @mod.globals[index].thread_local?
+    end
+
+    private def get_thread_local(index : Int32) : Nil
+      cell = thread_local(index)
+      type = @mod.globals[index].value_type
+      emit(IR::Op::FieldGet, a: cell, dst: push(type), code: slot_storage(type).value)
+    end
+
+    private def set_thread_local(index : Int32) : Nil
+      cell = thread_local(index)
+      emit(IR::Op::FieldSet, a: cell, b: pop_register, code: slot_storage(@mod.globals[index].value_type).value)
+    end
+
+    private def slot_storage(type : Types::ValueType) : Storage
+      type.v128? ? Storage::B128 : Storage::B64
+    end
+
+    # The address of a global that every thread has its own of. The first use by a
+    # thread may have to make room for it. Has to come before anything is popped.
+    private def thread_local(index : Int32) : Int32
+      cell = new_register(IR::RegClass::Int, @top)
+      reserve(1)
+      present = new_label
+      emit(IR::Op::ThreadLocal, dst: cell, aux: index)
+      branch_when(Condition.new(AST::Opcode::I64Eqz.value.to_u32, cell, IR::NONE, 0_u64, true), present)
+      helper(Helper::ThreadLocalNew, 0, imm: index.to_u64)
+      emit(IR::Op::ThreadLocal, dst: cell, aux: index)
+      place_label(present)
+      @top -= 1
+      cell
     end
 
     # Whether a global can change while another thread reads one half of it.
@@ -938,6 +974,12 @@ module Awsm::JIT
       opcode = inst.object_opcode
       operation = opcode.operation
       storage = atomic_storage(inst)
+      if opcode.place.global? && thread_local?(inst.index.to_i32)
+        address = thread_local(inst.index.to_i32)
+        replacement = operation.cmpxchg? ? pop_register : IR::NONE
+        operand = operation.load? ? IR::NONE : pop_register
+        return access_cell(opcode, storage, address, operand, replacement)
+      end
       # Above all operands, because these are needed after the address.
       above = @top
       replacement = operation.cmpxchg? ? pop_register : IR::NONE
@@ -951,7 +993,11 @@ module Awsm::JIT
       @top = operands_start
       emit(IR::Op::Address, dst: address, a: object, b: index, code: opcode.place.value.to_u32, aux: storage.value.to_i32,
         imm: opcode.place.struct? ? @mod.struct_layout(inst.index).offsets[inst.field_idx].to_u64 : inst.index.to_u64)
-      case operation
+      access_cell(opcode, storage, address, operand, replacement)
+    end
+
+    private def access_cell(opcode : AST::AtomicObjectOpcode, storage : Storage, address : Int32, operand : Int32, replacement : Int32) : Nil
+      case opcode.operation
       when .load?
         emit(IR::Op::CellLoad, a: address, dst: push_int, code: storage.value, flag: opcode.signed? == true)
       when .store?
@@ -959,6 +1005,27 @@ module Awsm::JIT
       else
         emit(IR::Op::CellModify, a: address, b: operand, c: replacement, dst: push_int, code: opcode.value, aux: storage.value.to_i32)
       end
+    end
+
+    private def lower(inst : AST::PublishInstruction) : Nil
+      emit(IR::Op::Publish, flag: true)
+    end
+
+    private def lower(inst : AST::WaitQueueInstruction) : Nil
+      case opcode = inst.wait_opcode
+      in .waitqueue_new?
+        helper(Helper::QueueNew, 0, reference)
+        emit(IR::Op::Publish)
+      in .waitqueue_notify? then helper(Helper::QueueNotify, 2, {Types::ValueType::I32})
+      in .global_wait?      then wait(inst, 3)
+      in .table_wait?, .memory_wait32?, .memory_wait64?, .struct_wait?
+        wait(inst, 4)
+      in .array_wait? then wait(inst, 5)
+      end
+    end
+
+    private def wait(inst : AST::WaitQueueInstruction, operands : Int32) : Nil
+      helper(Helper::QueueWait, operands, {Types::ValueType::I32}, Helper.pack_wait(inst))
     end
 
     # How the values are stored that an atomic instruction accesses. Those of
@@ -1240,12 +1307,12 @@ module Awsm::JIT
         return {final ? IR::TestKind::Final : IR::TestKind::Concrete, index.to_i32, @types[index].depth.to_u64}
       end
       kind = case type.abstract_type.not_nil!
-             in .any?, .func?, .extern?, .exn?           then IR::TestKind::All
-             in .none?, .no_func?, .no_extern?, .no_exn? then IR::TestKind::None
-             in .i31?                                    then IR::TestKind::I31
-             in .eq?                                     then IR::TestKind::Eq
-             in .struct?                                 then IR::TestKind::Struct
-             in .array?                                  then IR::TestKind::Array
+             in .any?, .func?, .extern?, .exn?, .wait_queue?              then IR::TestKind::All
+             in .none?, .no_func?, .no_extern?, .no_exn?, .no_wait_queue? then IR::TestKind::None
+             in .i31?                                                     then IR::TestKind::I31
+             in .eq?                                                      then IR::TestKind::Eq
+             in .struct?                                                  then IR::TestKind::Struct
+             in .array?                                                   then IR::TestKind::Array
              end
       {kind, 0, 0_u64}
     end

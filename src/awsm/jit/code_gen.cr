@@ -166,7 +166,8 @@ module Awsm::JIT
     private abstract def cell_load(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
     private abstract def cell_store(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
     private abstract def cell_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
-    private abstract def publish : Nil
+    private abstract def publish(reads : Bool) : Nil
+    private abstract def thread_local(global : Int32, dst : UInt32) : Nil
     # Loads the size of a table that other threads may grow, so that everything
     # is visible that they did before.
     private abstract def load_shared_table_size(dst : UInt32, table : UInt32) : Nil
@@ -472,7 +473,9 @@ module Awsm::JIT
         replacement = use(inst.c, 2) if inst.c >= 0
         define(inst.dst, 3) { |dst| cell_modify(inst, address, operand, replacement, dst) }
       in .publish?
-        publish
+        publish(inst.flag)
+      in .thread_local?
+        define(inst.dst, 2) { |dst| thread_local(inst.aux, dst) }
       in .global_get?
         define(inst.dst) { |dst| global(inst) { |cell, storage| load_field(storage, false, @registers[inst.dst].reg_class, dst, cell, 0) } }
       in .global_set?

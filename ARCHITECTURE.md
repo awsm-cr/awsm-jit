@@ -50,7 +50,9 @@ Atomic instructions check alignment, then bounds, and are sequentially consisten
 
 ## Shared objects
 
-Code for the shared-everything-threads proposal reads and writes globals, tables, structs and arrays that several threads use with the same instructions as shared memories, sequentially consistent whatever the ordering asked for. A new shared object is written completely before a barrier (`dmb ishst` on AArch64, nothing on x86-64) and only then becomes reachable. Vectors in mutable shared globals do not fit a register and go through helpers, which lock. Modules that do not use the proposal get the same code as without it.
+Code for the shared-everything-threads proposal reads and writes globals, tables, structs and arrays that several threads use with the same instructions as shared memories, sequentially consistent whatever the ordering asked for. A new shared object is written completely before a barrier (`dmb ishst` on AArch64, nothing on x86-64) and only then becomes reachable. Vectors in mutable shared globals do not fit a register and go through helpers, which lock. `publish` is a barrier (`dmb ish`) that also orders the reads before it. Waiting and notifying call the runtime.
+
+Every thread has a block with its values of the thread-local globals of a store, which the context refers to. The code compares the place of a global with the size of the block and turns the address into zero, without a branch, if the block is too small. Only then it calls a helper, which enlarges it. Modules that do not use the proposal get the same code as without it.
 
 ## Speculative execution
 

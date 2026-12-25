@@ -69,6 +69,43 @@ describe "Shared everything" do
     count.call("(mut v128)").should eq 0
   end
 
+  it "publishes with a barrier that also orders reads" do
+    source = "(module (func (param anyref) (result anyref) (publish (local.get 0))))"
+    ops(source).count(Op::Publish).should eq 1
+    {true, false}.each do |optimize|
+      # dmb ish
+      includes?(machine_code(ARCHITECTURES[0], source, optimize), words(0xd5033bbf_u32)).should be_true
+    end
+  end
+
+  it "finds thread-local globals through the thread, and makes room for them first" do
+    source = ->(type : String, code : String) { %[(module (global $g #{type} (v128.const i64x2 0 0)) (func #{code}))] }
+    {"(drop (global.get $g))", "(global.set $g (v128.const i64x2 1 1))"}.each do |code|
+      local = ops(source.call("(thread_local mut v128)", code))
+      local.count(Op::ThreadLocal).should eq 2
+      local.count(Op::Helper).should eq 1
+      # Without a call, unlike shared vectors, if there is room.
+      local.index!(Op::ThreadLocal).should be < local.index!(Op::Helper)
+      ops(source.call("(mut v128)", code)).should_not contain(Op::ThreadLocal)
+      ARCHITECTURES.each do |architecture|
+        {true, false}.each do |optimize|
+          machine_code(architecture, source.call("(thread_local mut v128)", code), optimize).should_not be_empty
+        end
+      end
+    end
+  end
+
+  it "tells the runtime what to wait for" do
+    instruction = Awsm::AST::WaitQueueInstruction.new(:memory_wait64, UInt32::MAX, 0xff_ffff_u32)
+    Awsm::JIT::Helper.unpack_wait(Awsm::JIT::Helper.pack_wait(instruction)).should eq({instruction.wait_opcode, UInt32::MAX, 0xff_ffff_u32})
+    expect_raises(Awsm::JIT::CompilationError) do
+      Awsm::JIT::Helper.pack_wait(Awsm::AST::WaitQueueInstruction.new(:struct_wait, 0_u32, 0x100_0000_u32))
+    end
+    # Other threads may enlarge a memory in the meantime.
+    Awsm::JIT::Helper::QueueWait.resizes_memory?.should be_true
+    Awsm::JIT::Helper::QueueNotify.resizes_memory?.should be_false
+  end
+
   it "keeps the numbers of helpers and stubs that other code uses" do
     Awsm::JIT::Helper::MemoryNotify.value.should eq 28
     Awsm::JIT::Stub::CallOther.table_index.should eq 29

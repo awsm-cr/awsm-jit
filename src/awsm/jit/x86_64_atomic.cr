@@ -75,8 +75,19 @@ module Awsm::JIT
       masm.pause
     end
 
-    # Stores are seen in order.
-    private def publish : Nil
+    # Stores are seen in order, and after what was read before them.
+    private def publish(reads : Bool) : Nil
+    end
+
+    private def thread_local(global : Int32, dst : UInt32) : Nil
+      load_instance(T0, @layout.globals + global * 8)
+      masm.load(true, T0, Mem.new(T0, offsetof(Abi::Global, @low)))
+      masm.load(true, T1, context(offsetof(Abi::Context, @thread_locals)))
+      masm.mov_imm(dst, 0_u64)
+      masm.alu(Alu::Cmp, true, T0, Mem.new(T1, offsetof(Abi::ThreadLocals, @size)))
+      masm.load(true, T1, Mem.new(T1, offsetof(Abi::ThreadLocals, @base)))
+      masm.lea(true, T0, Mem.new(T1, 0, T0))
+      masm.cmov(Cond::B, true, dst, T0)
     end
 
     private def cell_address(inst : IR::Inst, a : UInt32?, b : UInt32?, dst : UInt32) : Nil
