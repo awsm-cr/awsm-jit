@@ -150,6 +150,10 @@ module Awsm::JIT
 
     private def translate(inst : IR::Inst) : Nil
       case inst.op
+      when .label?
+        # Short loops can take twice as long if they cross such a border.
+        masm.align(32) if loop_labels.includes?(inst.aux)
+        super
       when .charge?
         super
         # Registers may come from slots now.
@@ -216,6 +220,22 @@ module Awsm::JIT
       else
         super
       end
+    end
+
+    # Labels that later instructions go back to, if they are worth aligning.
+    private getter loop_labels : Set(Int32) do
+      labels = Set(Int32).new
+      return labels unless @optimize && @function.has_loop?
+      placed = BitSet.new(@function.label_count)
+      @function.insts.each do |inst|
+        case inst.op
+        when .label?                  then placed.add(inst.aux)
+        when .jump?, .branch_compare? then labels << inst.aux if placed.includes?(inst.aux)
+        when .branch_table?
+          @function.tables[inst.aux].each { |label| labels << label if placed.includes?(label) }
+        end
+      end
+      labels
     end
 
     # Whether the address of a store no longer depends on the register of its first

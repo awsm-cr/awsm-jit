@@ -276,6 +276,7 @@ class X86Decoder
       return MachineInstruction.new(:constant, low, addend: @wide ? value : value & UInt32::MAX)
     when 0xc3 then return MachineInstruction.new(:return)
     when 0xcc then return MachineInstruction.new(:barrier)
+    when 0x90 then return MachineInstruction.new(:other)
     when 0xe8 then immediate(4); return MachineInstruction.new(:call)
     when 0xe9 then @distance = immediate(4); return MachineInstruction.new(:jump)
     when 0xeb then @distance = immediate(1); return MachineInstruction.new(:jump)
@@ -348,6 +349,7 @@ class X86Decoder
     opcode = byte
     case opcode
     when 0x0b then MachineInstruction.new(:barrier)
+    when 0x1f then modrm; MachineInstruction.new(:other)
     when 0x40..0x4f
       modrm
       MachineInstruction.new(:select, @reg, [@rm || -1, @reg], condition: (opcode & 15).to_i32)
