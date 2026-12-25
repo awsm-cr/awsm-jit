@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "./support/machine_code"
 
 private ARCHITECTURES = {Awsm::JIT::Architecture::AArch64, Awsm::JIT::Architecture::X86_64}
 
@@ -20,7 +21,19 @@ describe Awsm::JIT::CodeGen do
 
       it "makes loops shorter by keeping variables in registers" do
         info = module_info(LOOP)
-        generate(architecture, info).code.size.should be < generate(architecture, info, optimize: false).code.size
+        # Except for the padding in front of loops, which only makes them faster,
+        # and what runs seldom.
+        sizes = {true, false}.map do |optimize|
+          code = generate(architecture, info, optimize: optimize).code
+          decoder = architecture.a_arch64? ? AArch64Decoder.new(code) : X86Decoder.new(code)
+          count, returned = 0, false
+          decoder.each do |inst, _|
+            returned ||= inst.kind.return?
+            count += 1 unless returned || inst.kind.other?
+          end
+          count
+        end
+        sizes[0].should be < sizes[1]
       end
 
       it "only counts instructions when asked to" do

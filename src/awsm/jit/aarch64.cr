@@ -394,14 +394,49 @@ module Awsm::JIT
       masm.ldr(function, T0)
       masm.cmp_imm(true, function, 0_u64)
       emit_jump_if(Test.new(Cond::EQ.value), trap_label(TrapCode::UninitializedElement))
-      type = @mod.types.section[inst.code]
-      masm.ldr(T0, function)
-      done = masm.label
-      compare_type(T0, inst.code.to_i32, @mod.types[inst.code].depth, type.final?, done)
-      masm.bind(done)
+      compare_function_type(function, inst.code.to_i32)
+      return call_checked(inst.imm.to_i32, function, inst.code.to_i32) unless inst.flag
       emit_jump_if(Test.new(Cond::NE.value), trap_label(TrapCode::IndirectCallTypeMismatch))
       guard(T0, function, Cond::EQ)
-      call_function(inst.imm.to_i32, inst.flag)
+      call_function(inst.imm.to_i32, true)
+    end
+
+    # Sets the flags to equal if *function* is of a subtype of type *index*.
+    private def compare_function_type(function : UInt32, index : Int32) : Nil
+      done = masm.label
+      masm.ldr(T0, function)
+      compare_type(T0, index, @mod.types[index].depth, @mod.types.section[index].final?, done)
+      masm.bind(done)
+    end
+
+    # Calls *function* if the flags say that its type is right. Looks at its
+    # instance too before branching, so that one branch and one guard do for both.
+    private def call_checked(base : Int32, function : UInt32, index : Int32) : Nil
+      masm.ldr(T1, function, offsetof(Abi::Function, @instance).to_i64)
+      masm.ccmp(true, T1, INSTANCE, Cond::EQ)
+      position = @inst.position
+      defer do |slow, resume|
+        emit_jump_if(Test.new(Cond::NE.value), slow)
+        guard(T0, function, Cond::EQ)
+        enter_frame_keeping(base, T0)
+        masm.ldr(T1, T0, offsetof(Abi::Function, @code).to_i64)
+        masm.blr(T1)
+        record_site
+        mismatch = trap_label(TrapCode::IndirectCallTypeMismatch)
+        @deferred << -> do
+          masm.bind(slow)
+          compare_function_type(function, index)
+          masm.b_cond(Cond::NE, mismatch)
+          guard(T0, function, Cond::EQ)
+          enter_frame_keeping(base, T0)
+          load_table(T1, Stub::CallOther.table_index)
+          masm.blr(T1)
+          record_site(position)
+          masm.b(resume)
+          nil
+        end
+      end
+      leave_frame(base)
     end
 
     # Sets the flags to equal if the runtime type in *type* is a subtype of type
@@ -738,7 +773,7 @@ module Awsm::JIT
         base = limit = T1
       end
       ending = inst.imm &+ size
-      if inst.imm <= UInt32::MAX && checked?(inst.a, inst.aux, ending)
+      if inst.imm <= UInt32::MAX && ({{ flag?(:awsm_nobounds) }} && reserved?(inst.aux, ending) || checked?(inst.a, inst.aux, ending))
         masm.ldr(T1, T1) if inst.aux != 0
         return present_address(base, address, inst.imm, size, narrow?(inst.aux))
       end

@@ -133,7 +133,14 @@ module Awsm::JIT
       lower_body(body)
       emit_return if @reachable
       finish_charge
+      pay_nothing unless @metered || @function.has_loop? || @function.insts.any?(&.op.calls?)
       @function
+    end
+
+    # Without loops and calls a function soon returns to what does pay for work.
+    private def pay_nothing : Nil
+      first = @function.insts.index!(&.op.charge?)
+      @function.insts[first] = @function.insts[first].copy_with(imm: 0_u64)
     end
 
     private def declare_local(type : Types::ValueType) : Nil

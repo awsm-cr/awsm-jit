@@ -147,6 +147,11 @@ module Awsm::JIT
       # Pays for imm units of work.
       Charge
 
+      # Whether another function runs, or this one in place of itself.
+      def calls? : Bool
+        call? || call_indirect? || call_ref?
+      end
+
       # Whether generated code may write the result before it has read all
       # operands, so that they must not share a register.
       def early_result? : Bool

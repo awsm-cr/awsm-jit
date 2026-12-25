@@ -641,14 +641,64 @@ module Awsm::JIT
       masm.load(true, RDX, Mem.new(T1))
       masm.test(true, RDX, RDX)
       jump_if(Cond::E, trap_label(TrapCode::UninitializedElement))
-      masm.load(true, T0, Mem.new(RDX))
-      done = masm.label
-      compare_type(T0, inst.code.to_i32, @mod.types[inst.code].depth, @mod.types.section[inst.code].final?, done)
-      masm.bind(done)
+      depth, final = @mod.types[inst.code].depth, @mod.types.section[inst.code].final?
+      return call_checked(inst.imm.to_i32, inst.code.to_i32, depth, final) unless inst.flag
+      compare_function_type(inst.code.to_i32, depth, final)
       jump_if(Cond::NE, trap_label(TrapCode::IndirectCallTypeMismatch))
       masm.mov(true, T0, RDX)
       guard(T0, Cond::NE, T1)
-      call_function(inst.imm.to_i32, inst.flag)
+      tail_call(nil)
+    end
+
+    # Sets the flags to equal if the function in `rdx` is of a subtype of type
+    # *index*.
+    private def compare_function_type(index : Int32, depth : Int32, final : Bool) : Nil
+      done = masm.label
+      masm.load(true, T0, Mem.new(RDX))
+      compare_type(T0, index, depth, final, done)
+      masm.bind(done)
+    end
+
+    # Calls the function in `rdx` if it is of a subtype of type *index*. Looks at
+    # its type and its instance before branching, so that one branch and one guard
+    # do for both.
+    private def call_checked(base : Int32, index : Int32, depth : Int32, final : Bool) : Nil
+      if !final && depth >= MIN_ANCESTORS
+        compare_function_type(index, depth, final)
+        jump_if(Cond::NE, trap_label(TrapCode::IndirectCallTypeMismatch))
+        masm.mov(true, T0, RDX)
+        guard(T0, Cond::NE, T1)
+        return call_function(base, false)
+      end
+      masm.load(true, T1, Mem.new(RDX))
+      masm.load(true, T1, Mem.new(T1, sizeof(Abi::TypeInfo) + depth * 8)) unless final
+      masm.alu(Alu::Xor, true, T1, Mem.new(INSTANCE, @layout.types + index * 8))
+      masm.mov(true, T0, INSTANCE)
+      masm.alu(Alu::Xor, true, T0, Mem.new(RDX, offsetof(Abi::Function, @instance)))
+      masm.alu(Alu::Or, true, T1, T0)
+      position = @inst.position
+      defer do |slow, resume|
+        masm.jcc(Cond::NE, slow)
+        masm.mov(true, T0, RDX)
+        guard(T0, Cond::NE, T1)
+        enter_frame(base)
+        masm.call_indirect(Mem.new(T0, offsetof(Abi::Function, @code)))
+        record_site
+        mismatch = trap_label(TrapCode::IndirectCallTypeMismatch)
+        @deferred << -> do
+          masm.bind(slow)
+          compare_function_type(index, depth, final)
+          masm.jcc(Cond::NE, mismatch)
+          masm.mov(true, T0, RDX)
+          guard(T0, Cond::NE, T1)
+          enter_frame(base)
+          call_stub(Stub::CallOther)
+          record_site(position)
+          masm.jmp(resume)
+          nil
+        end
+      end
+      leave_frame(base)
     end
 
     # Sets the flags to equal if the runtime type in *type* is a subtype of type
@@ -1197,7 +1247,7 @@ module Awsm::JIT
     private def memory_address(inst : IR::Inst, address : UInt32, size : Int32) : Mem
       base = inst.aux == 0 ? MEMORY : T1
       ending = inst.imm &+ size
-      if inst.imm <= UInt32::MAX && checked?(inst.a, inst.aux, ending)
+      if inst.imm <= UInt32::MAX && ({{ flag?(:awsm_nobounds) }} && reserved?(inst.aux, ending) || checked?(inst.a, inst.aux, ending))
         if inst.aux != 0
           load_instance(T1, @layout.memories + inst.aux * 8)
           masm.load(true, T1, Mem.new(T1))
