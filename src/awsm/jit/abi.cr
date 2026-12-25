@@ -143,6 +143,16 @@ module Awsm::JIT
     ThrowRef
     MemoryWait
     MemoryNotify
+    # Accesses to vectors in globals that several threads use. The numbers of these
+    # follow those of the stubs, which keeps generated code the same that needs
+    # neither.
+    VectorGet = 38
+    VectorSet
+
+    # Size of `Abi::Context#table`.
+    def self.table_size : Int32
+      VectorSet.value + 1
+    end
 
     # Whether linear memory may have a different size afterwards.
     def resizes_memory? : Bool
@@ -170,7 +180,7 @@ module Awsm::JIT
 
     # Index into `Abi::Context#table`.
     def table_index : Int32
-      Helper.values.size + value
+      Helper::MemoryNotify.value + 1 + value
     end
   end
 

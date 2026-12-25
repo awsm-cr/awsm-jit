@@ -790,12 +790,20 @@ module Awsm::JIT
         set_local(index, pop)
         push_local(index)
       when .global_get?
+        return helper(Helper::VectorGet, 0, {Types::ValueType::V128}, index.to_u64) if locked_global?(index)
         emit(IR::Op::GlobalGet, dst: push(@mod.globals[index].value_type), aux: index)
       when .global_set?
+        return helper(Helper::VectorSet, 1, imm: index.to_u64) if locked_global?(index)
         emit(IR::Op::GlobalSet, a: pop_register, aux: index)
       else
         unsupported(inst)
       end
+    end
+
+    # Whether a global can change while another thread reads one half of it.
+    private def locked_global?(index : Int32) : Bool
+      type = @mod.globals[index]
+      type.shared? && type.mutable && type.value_type.v128?
     end
 
     private def set_local(index : Int32, operand : Operand) : Nil
@@ -920,6 +928,50 @@ module Awsm::JIT
       emit(IR::Op::Fence)
     end
 
+    private def lower(inst : AST::AtomicPauseInstruction) : Nil
+      emit(IR::Op::Pause)
+    end
+
+    # Every access is sequentially consistent, which is more than acquire and
+    # release ask for.
+    private def lower(inst : AST::AtomicObjectInstruction) : Nil
+      opcode = inst.object_opcode
+      operation = opcode.operation
+      storage = atomic_storage(inst)
+      # Above all operands, because these are needed after the address.
+      above = @top
+      replacement = operation.cmpxchg? ? pop_register : IR::NONE
+      operand = operation.load? ? IR::NONE : pop_register
+      index = opcode.place.array? ? pop_register : IR::NONE
+      object = opcode.place.global? ? IR::NONE : pop_register
+      operands_start = @top
+      @top = above
+      address = new_register(IR::RegClass::Int, above)
+      reserve(1)
+      @top = operands_start
+      emit(IR::Op::Address, dst: address, a: object, b: index, code: opcode.place.value.to_u32, aux: storage.value.to_i32,
+        imm: opcode.place.struct? ? @mod.struct_layout(inst.index).offsets[inst.field_idx].to_u64 : inst.index.to_u64)
+      case operation
+      when .load?
+        emit(IR::Op::CellLoad, a: address, dst: push_int, code: storage.value, flag: opcode.signed? == true)
+      when .store?
+        emit(IR::Op::CellStore, a: address, b: operand, code: storage.value)
+      else
+        emit(IR::Op::CellModify, a: address, b: operand, c: replacement, dst: push_int, code: opcode.value, aux: storage.value.to_i32)
+      end
+    end
+
+    # How the values are stored that an atomic instruction accesses. Those of
+    # globals are as large as their type, rather than as the slot that they have.
+    private def atomic_storage(inst : AST::AtomicObjectInstruction) : Storage
+      case inst.object_opcode.place
+      in .global? then Storage.of(@mod.globals[inst.index].value_type)
+      in .table?  then Storage::B64
+      in .struct? then Storage.of(@types.section.struct_type(inst.index).fields[inst.field_idx].storage_type)
+      in .array?  then @mod.element_storage(inst.index)
+      end
+    end
+
     private def lower(inst : AST::AtomicMemInstruction) : Nil
       memory = inst.memarg.mem_idx.to_i32
       offset = inst.memarg.offset
@@ -1019,7 +1071,7 @@ module Awsm::JIT
         emit(IR::Op::ArraySize, a: pop_register, dst: push_int)
       when .any_convert_extern?, .extern_convert_any?
         # Both hierarchies share one representation.
-      when .ref_i31?
+      when .ref_i31?, .ref_i31_shared?
         value = pop_register
         shifted = new_register(IR::RegClass::Int, @top)
         emit(IR::Op::Numeric, dst: shifted, a: value, b: IR::IMM, imm: 1_u64, code: AST::Opcode::I32Shl.value.to_u32)
@@ -1054,6 +1106,13 @@ module Awsm::JIT
       else
         unsupported(inst)
       end
+      publish(type) if inst.gc_opcode.struct_new_default? || inst.gc_opcode.array_new? || inst.gc_opcode.array_new_default?
+    end
+
+    # Makes the contents of an object of *type* that was just created visible to
+    # every thread that will see a reference to it.
+    private def publish(type : UInt32) : Nil
+      emit(IR::Op::Publish) if @types.section[type].shared?
     end
 
     private def reference
@@ -1068,6 +1127,7 @@ module Awsm::JIT
       end
       helper(Helper::StructNew, 0, reference, type.to_u64)
       finish_object
+      publish(type)
     end
 
     @fields = [] of {Operand, Int32, Storage}
@@ -1116,6 +1176,7 @@ module Awsm::JIT
       push_constant(IR::RegClass::Int, inst.count.to_u64)
       helper(Helper::ArrayNewDefault, 1, reference, inst.type_idx.to_u64)
       finish_object
+      publish(inst.type_idx)
     end
 
     private def lower(inst : AST::GcArraySegInstruction) : Nil
@@ -1127,6 +1188,7 @@ module Awsm::JIT
       when .array_init_elem? then helper(Helper::ArrayInitElem, 4, imm: imm)
       else                        unsupported(inst)
       end
+      publish(inst.type_idx) if inst.gc_opcode.array_new_data? || inst.gc_opcode.array_new_elem?
     end
 
     private def lower(inst : AST::GcArrayCopyInstruction) : Nil

@@ -390,7 +390,7 @@ module Awsm::JIT
     end
 
     private def call_indirect(inst : IR::Inst, index : UInt32) : Nil
-      table_address(inst, index, TrapCode::UndefinedElement)
+      table_address(inst.aux, index, TrapCode::UndefinedElement)
       masm.load(true, RDX, Mem.new(T1))
       masm.test(true, RDX, RDX)
       jump_if(Cond::E, trap_label(TrapCode::UninitializedElement))
@@ -1065,8 +1065,10 @@ module Awsm::JIT
     end
 
     # Leaves the address of an element in T1 after checking the index.
-    private def table_address(inst : IR::Inst, index : UInt32, trap : TrapCode) : Nil
-      load_instance(T1, @layout.tables + inst.aux * 8)
+    # Loads are in order anyway, and the base never changes if other threads can
+    # grow the table.
+    private def table_address(table : Int32, index : UInt32, trap : TrapCode) : Nil
+      load_instance(T1, @layout.tables + table * 8)
       masm.alu(Alu::Cmp, true, index, Mem.new(T1, offsetof(Abi::Table, @size)))
       jump_if(Cond::AE, trap_label(trap))
       masm.load(true, T1, Mem.new(T1))
@@ -1074,13 +1076,17 @@ module Awsm::JIT
       guard(T1, Cond::AE, T0)
     end
 
+    private def load_shared_table_size(dst : UInt32, table : UInt32) : Nil
+      masm.load(true, dst, Mem.new(table, offsetof(Abi::Table, @size)))
+    end
+
     private def table_get(inst : IR::Inst, index : UInt32, dst : UInt32) : Nil
-      table_address(inst, index, TrapCode::TableOutOfBounds)
+      table_address(inst.aux, index, TrapCode::TableOutOfBounds)
       masm.load(true, dst, Mem.new(T1))
     end
 
     private def table_set(inst : IR::Inst, index : UInt32, value : UInt32) : Nil
-      table_address(inst, index, TrapCode::TableOutOfBounds)
+      table_address(inst.aux, index, TrapCode::TableOutOfBounds)
       masm.store(true, Mem.new(T1), value)
     end
 

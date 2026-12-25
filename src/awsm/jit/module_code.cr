@@ -9,7 +9,7 @@ module Awsm::JIT
   # Version of the generated code and of everything it relies on: the layout of
   # what it accesses, its calling conventions, stubs and helpers. Must increase
   # with every change to them, because code is kept in caches.
-  ABI_VERSION = 6
+  ABI_VERSION = 7
 
   # When functions are optimized.
   enum Tier

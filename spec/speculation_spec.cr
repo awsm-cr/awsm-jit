@@ -72,6 +72,21 @@ private ACCESSES = {
       (array.set $c (local.get 2) (local.get 6) (local.get 7))
       (array.set $a (local.get 0) (local.get 6) (local.get 3))))
     WAT
+  "shared tables" => {5, <<-WAT},
+    (module (table shared 10 20 (ref null (shared eq))) (func (param i32 i32 i32 i32 i32 (ref null (shared eq))) (result (ref null (shared eq)) (ref null (shared any)))
+      (table.set (local.get 0) (local.get 5)) (table.atomic.set seqcst 0 (local.get 1) (local.get 5))
+      (drop (table.atomic.rmw.xchg acqrel 0 (local.get 2) (local.get 5)))
+      (table.get (local.get 3)) (table.atomic.get acqrel 0 (local.get 4))))
+    WAT
+  "atomic accesses to arrays" => {5, <<-WAT},
+    (module (type $a (shared (array (mut i8)))) (type $b (shared (array (mut i64)))) (type $c (array (mut i32)))
+      (func (param (ref null $a) (ref null $b) (ref $c) i32 i32 i32 i32 i32 i64) (result i32 i64 i32)
+      (array.atomic.get_s seqcst $a (local.get 0) (local.get 3))
+      (array.atomic.set seqcst $a (local.get 0) (local.get 4) (local.get 3))
+      (array.atomic.rmw.add seqcst $b (local.get 1) (local.get 5) (local.get 8))
+      (array.atomic.set acqrel $b (local.get 1) (local.get 6) (local.get 8))
+      (array.atomic.rmw.cmpxchg acqrel $c (local.get 2) (local.get 7) (local.get 3) (local.get 4))))
+    WAT
 }
 
 # Functions that check what a reference is before they use it as that.

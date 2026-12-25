@@ -87,6 +87,24 @@ module Awsm::JIT
       # stored. For a compare and exchange, that is c if it was b.
       AtomicModify
       Fence
+      # A hint that the thread waits in a loop.
+      Pause
+
+      # dst = the native address of something that `CellLoad`, `CellStore` and
+      # `CellModify` access. `code` is the `AST::AtomicPlace`: global imm, the
+      # element at index a of table imm, the field at byte offset imm of a, or
+      # the element b of array a, stored as `aux`. Traps like other accesses.
+      Address
+      # Atomic accesses to address a, which is aligned, stored as `code`; `flag`
+      # sign extends.
+      CellLoad
+      CellStore
+      # Like `AtomicModify`, for the `AST::AtomicObjectOpcode` `code` and what is
+      # stored as `aux`.
+      CellModify
+      # Other threads see what was stored before this if they see an address that is
+      # stored after it.
+      Publish
 
       GlobalGet
       GlobalSet
@@ -131,7 +149,7 @@ module Awsm::JIT
       def early_result? : Bool
         case self
         when .vector?, .shuffle?, .select?, .load_lane?, .table_get?, .array_get?, .type_test?,
-             .atomic_modify?
+             .atomic_modify?, .cell_modify?
           true
         else
           false

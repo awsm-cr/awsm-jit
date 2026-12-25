@@ -25,24 +25,28 @@ module Awsm::JIT
     private def atomic_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
       size = atomic_size(inst)
       atomic_address(inst, address, size)
+      modify(size, AST::AtomicOpcode.new(inst.code).operation, T0, operand, replacement, dst)
+    end
+
+    private def modify(size : Int32, operation : AST::AtomicOperation, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
       again, done = masm.label, masm.label
       masm.bind(again)
-      masm.ldaxr(size, dst, T0)
+      masm.ldaxr(size, dst, address)
       if replacement
         size < 2 ? masm.cmp_ext(dst, operand, size) : masm.cmp(size == 3, dst, operand)
         masm.b_cond(Cond::NE, done)
-        masm.stlxr(size, T1, replacement, T0)
+        masm.stlxr(size, T1, replacement, address)
         masm.cbnz(false, T1, again)
         masm.bind(done)
       else
-        masm.stlxr(size, STATUS, combine(inst, dst, operand), T0)
+        masm.stlxr(size, STATUS, combine(operation, dst, operand), address)
         masm.cbnz(false, STATUS, again)
       end
     end
 
     # Register with the value to store, given the *old* one.
-    private def combine(inst : IR::Inst, old : UInt32, operand : UInt32) : UInt32
-      case AST::AtomicOpcode.new(inst.code).operation
+    private def combine(operation : AST::AtomicOperation, old : UInt32, operand : UInt32) : UInt32
+      case operation
       when .add? then masm.add(true, T1, old, operand)
       when .sub? then masm.sub(true, T1, old, operand)
       when .and? then masm.and(true, T1, old, operand)
@@ -57,6 +61,52 @@ module Awsm::JIT
       masm.dmb_ish
     end
 
+    private def pause : Nil
+      masm.yield_hint
+    end
+
+    private def publish : Nil
+      masm.dmb_ishst
+    end
+
+    private def cell_address(inst : IR::Inst, a : UInt32?, b : UInt32?, dst : UInt32) : Nil
+      case AST::AtomicPlace.new(inst.code.to_i32)
+      in .global?
+        load_instance(dst, @layout.globals + inst.imm.to_i32 * 8)
+      in .table?
+        table_address(inst.imm.to_i32, a.not_nil!, TrapCode::TableOutOfBounds)
+        masm.mov(true, dst, T0)
+      in .struct?
+        object = a.not_nil!
+        masm.cmp_imm(true, object, 0_u64)
+        emit_jump_if(Test.new(Cond::EQ.value), trap_label(TrapCode::NullStructReference))
+        add_offset(dst, object, inst.imm)
+      in .array?
+        element_address(a.not_nil!, b.not_nil!, Storage.new(inst.aux.to_u32))
+        masm.add_imm(true, dst, T0, sizeof(Abi::ArrayObject).to_u64)
+      end
+    end
+
+    private def cell_load(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+      size = Storage.new(inst.code).shift
+      masm.ldar(size, dst, address)
+      masm.sxt(false, dst, dst, 8 << size) if inst.flag
+    end
+
+    private def cell_store(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
+      masm.stlr(Storage.new(inst.code).shift, value, address)
+    end
+
+    private def cell_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
+      modify(Storage.new(inst.aux.to_u32).shift, AST::AtomicObjectOpcode.new(inst.code).operation, address, operand, replacement, dst)
+    end
+
+    private def add_offset(dst : UInt32, base : UInt32, offset : UInt64) : Nil
+      return masm.add_imm(true, dst, base, offset) if Asm::AArch64.arith_imm?(offset)
+      masm.mov_imm(T1, offset)
+      masm.add(true, dst, base, T1)
+    end
+
     # Leaves the native address in T0, after checking alignment and bounds.
     private def atomic_address(inst : IR::Inst, address : UInt32, size : Int32) : Nil
       check_alignment(inst, address, size)
@@ -65,11 +115,8 @@ module Awsm::JIT
         masm.add(true, T0, target.base, index)
       elsif target.offset < 0
         masm.sub_imm(true, T0, target.base, (-target.offset).to_u64)
-      elsif Asm::AArch64.arith_imm?(target.offset.to_u64)
-        masm.add_imm(true, T0, target.base, target.offset.to_u64)
       else
-        masm.mov_imm(T1, target.offset.to_u64)
-        masm.add(true, T0, target.base, T1)
+        add_offset(T0, target.base, target.offset.to_u64)
       end
     end
 

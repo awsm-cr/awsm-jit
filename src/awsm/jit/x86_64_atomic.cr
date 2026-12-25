@@ -23,11 +23,15 @@ module Awsm::JIT
     # are in RCX and RDX.
     private def atomic_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
       size = atomic_size(inst)
-      bits = 8 << size
       check_alignment(inst, address, size)
       masm.lea(true, T0, memory_address(inst, address, 1 << size))
+      modify(size, AST::AtomicOpcode.new(inst.code).operation, operand, replacement, dst)
+    end
+
+    # Changes what is at the address in T0.
+    private def modify(size : Int32, operation : AST::AtomicOperation, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
+      bits = 8 << size
       target = Mem.new(T0)
-      operation = AST::AtomicOpcode.new(inst.code).operation
       case operation
       when .add?, .sub?
         masm.mov(true, T1, operand)
@@ -65,6 +69,45 @@ module Awsm::JIT
 
     private def fence : Nil
       masm.mfence
+    end
+
+    private def pause : Nil
+      masm.pause
+    end
+
+    # Stores are seen in order.
+    private def publish : Nil
+    end
+
+    private def cell_address(inst : IR::Inst, a : UInt32?, b : UInt32?, dst : UInt32) : Nil
+      case AST::AtomicPlace.new(inst.code.to_i32)
+      in .global?
+        load_instance(dst, @layout.globals + inst.imm.to_i32 * 8)
+      in .table?
+        table_address(inst.imm.to_i32, a.not_nil!, TrapCode::TableOutOfBounds)
+        masm.mov(true, dst, T1)
+      in .struct?
+        object = a.not_nil!
+        masm.test(true, object, object)
+        jump_if(Cond::E, trap_label(TrapCode::NullStructReference))
+        masm.lea(true, dst, Mem.new(object, inst.imm.to_i32))
+      in .array?
+        masm.lea(true, dst, element_address(a.not_nil!, b.not_nil!, Storage.new(inst.aux.to_u32)))
+      end
+    end
+
+    private def cell_load(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+      load(Storage.new(inst.code), inst.flag, IR::RegClass::Int, dst, Mem.new(address))
+    end
+
+    private def cell_store(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
+      masm.mov(true, RDX, value)
+      masm.xchg(Storage.new(inst.code).size * 8, Mem.new(address), RDX)
+    end
+
+    private def cell_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
+      masm.mov(true, T0, address)
+      modify(Storage.new(inst.aux.to_u32).shift, AST::AtomicObjectOpcode.new(inst.code).operation, operand, replacement, dst)
     end
 
     private def check_alignment(inst : IR::Inst, address : UInt32, size : Int32) : Nil

@@ -161,6 +161,15 @@ module Awsm::JIT
     private abstract def atomic_store(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
     private abstract def atomic_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
     private abstract def fence : Nil
+    private abstract def pause : Nil
+    private abstract def cell_address(inst : IR::Inst, a : UInt32?, b : UInt32?, dst : UInt32) : Nil
+    private abstract def cell_load(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+    private abstract def cell_store(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
+    private abstract def cell_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
+    private abstract def publish : Nil
+    # Loads the size of a table that other threads may grow, so that everything
+    # is visible that they did before.
+    private abstract def load_shared_table_size(dst : UInt32, table : UInt32) : Nil
     private abstract def table_get(inst : IR::Inst, index : UInt32, dst : UInt32) : Nil
     private abstract def table_set(inst : IR::Inst, index : UInt32, value : UInt32) : Nil
     private abstract def array_get(inst : IR::Inst, array : UInt32, index : UInt32, dst : UInt32) : Nil
@@ -435,6 +444,23 @@ module Awsm::JIT
         define(inst.dst, 3) { |dst| atomic_modify(inst, address, operand, replacement, dst) }
       in .fence?
         fence
+      in .pause?
+        pause
+      in .address?
+        a = use(inst.a, 0) if inst.a >= 0
+        b = use(inst.b, 1) if inst.b >= 0
+        define(inst.dst, 2) { |dst| cell_address(inst, a, b, dst) }
+      in .cell_load?
+        address = use(inst.a, 0)
+        define(inst.dst, 1) { |dst| cell_load(inst, address, dst) }
+      in .cell_store?
+        cell_store(inst, use(inst.a, 0), use(inst.b, 1))
+      in .cell_modify?
+        address, operand = use(inst.a, 0), use(inst.b, 1)
+        replacement = use(inst.c, 2) if inst.c >= 0
+        define(inst.dst, 3) { |dst| cell_modify(inst, address, operand, replacement, dst) }
+      in .publish?
+        publish
       in .global_get?
         define(inst.dst) { |dst| global(inst) { |cell, storage| load_field(storage, false, @registers[inst.dst].reg_class, dst, cell, 0) } }
       in .global_set?
@@ -448,7 +474,11 @@ module Awsm::JIT
       in .table_size?
         define(inst.dst) do |dst|
           load_instance(dst, @layout.tables + inst.aux * 8)
-          load_field(Storage::B64, false, IR::RegClass::Int, dst, dst, offsetof(Abi::Table, @size))
+          if @mod.tables[inst.aux].shared?
+            load_shared_table_size(dst, dst)
+          else
+            load_field(Storage::B64, false, IR::RegClass::Int, dst, dst, offsetof(Abi::Table, @size))
+          end
         end
       in .call?
         return call(inst.aux, 0, tail: true) if inst.flag

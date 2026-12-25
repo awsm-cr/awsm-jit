@@ -390,7 +390,7 @@ module Awsm::JIT
 
     private def call_indirect(inst : IR::Inst, index : UInt32) : Nil
       function = 15_u32
-      table_address(inst, index, TrapCode::UndefinedElement)
+      table_address(inst.aux, index, TrapCode::UndefinedElement)
       masm.ldr(function, T0)
       masm.cmp_imm(true, function, 0_u64)
       emit_jump_if(Test.new(Cond::EQ.value), trap_label(TrapCode::UninitializedElement))
@@ -902,22 +902,33 @@ module Awsm::JIT
     end
 
     # Leaves the address of an element in T0 after checking the index.
-    private def table_address(inst : IR::Inst, index : UInt32, trap : TrapCode) : Nil
-      load_instance(T1, @layout.tables + inst.aux * 8)
-      masm.ldp(T0, T1, T1)
+    private def table_address(table : Int32, index : UInt32, trap : TrapCode) : Nil
+      load_instance(T1, @layout.tables + table * 8)
+      if @mod.tables[table].shared?
+        # The base never changes.
+        masm.ldr(T0, T1)
+        load_shared_table_size(T1, T1)
+      else
+        masm.ldp(T0, T1, T1)
+      end
       masm.cmp(true, index, T1)
       emit_jump_if(Test.new(Cond::HS.value), trap_label(trap))
       masm.add_lsl(true, T0, T0, index, 3)
       guard(T0, T0, Cond::LO)
     end
 
+    private def load_shared_table_size(dst : UInt32, table : UInt32) : Nil
+      masm.add_imm(true, dst, table, offsetof(Abi::Table, @size).to_u64)
+      masm.ldar(3, dst, dst)
+    end
+
     private def table_get(inst : IR::Inst, index : UInt32, dst : UInt32) : Nil
-      table_address(inst, index, TrapCode::TableOutOfBounds)
+      table_address(inst.aux, index, TrapCode::TableOutOfBounds)
       masm.ldr(dst, T0)
     end
 
     private def table_set(inst : IR::Inst, index : UInt32, value : UInt32) : Nil
-      table_address(inst, index, TrapCode::TableOutOfBounds)
+      table_address(inst.aux, index, TrapCode::TableOutOfBounds)
       masm.str(value, T0)
     end
 

@@ -11,7 +11,7 @@ require "../src/awsm-jit"
 
 def module_info(source : String) : Awsm::JIT::ModuleInfo
   mod = Awsm::Text::Parser.parse(source)
-  Awsm::JIT::ModuleInfo.new(mod, Awsm::Validation::Validator.validate(mod))
+  Awsm::JIT::ModuleInfo.new(mod, Awsm::Validation::Validator.validate(mod, shared_everything: true))
 end
 
 def generate(architecture, info, index = 0, metered = false, optimize = true) : Awsm::JIT::CompiledFunction
