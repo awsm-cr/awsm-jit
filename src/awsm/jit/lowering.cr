@@ -228,10 +228,12 @@ module Awsm::JIT
     end
 
     # Writes *operand*, which is not used again, to *register*. If the last
-    # instruction computed it, that instruction is redirected instead.
+    # instruction computed it, that instruction is redirected instead, unless it
+    # could then overwrite an operand it still needs.
     private def move_into(register : Int32, operand : Operand) : Nil
       last = @function.insts.last
-      if operand.temporary? && operand.register != register && last.dst == operand.register && !last.op.catch?
+      if operand.temporary? && operand.register != register && last.dst == operand.register && !last.op.catch? &&
+         !(last.op.early_result? && last.reads?(register))
         @function.insts[-1] = last.copy_with(dst: register)
       else
         copy(register, operand)

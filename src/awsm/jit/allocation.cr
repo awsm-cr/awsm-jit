@@ -146,18 +146,9 @@ module Awsm::JIT
           inst = insts[i]
           live.delete(inst.dst) if inst.dst >= 0
           @across[i] = live.dup if constraints[i].clobbers? || inst.op.charge?
-          Allocation.each_use(inst) { |register| add.call(register) }
+          inst.each_use { |register| add.call(register) }
         end
       end
-    end
-
-    # Yields the registers an instruction reads.
-    def self.each_use(inst : IR::Inst, & : Int32 ->) : Nil
-      yield inst.a if inst.a >= 0
-      yield inst.b if inst.b >= 0
-      yield inst.c if inst.c >= 0
-      # The right operand of the comparison that decides a `Select`.
-      yield inst.aux if inst.op.select? && inst.aux >= 0
     end
 
     private def ends_block?(inst : IR::Inst) : Bool
@@ -229,7 +220,7 @@ module Awsm::JIT
       number = Array.new(@function.registers.size, -1)
       blocks.each_with_index do |block, b|
         (block.first..block.last).each do |i|
-          Allocation.each_use(insts[i]) do |register|
+          insts[i].each_use do |register|
             next if seen_in[register] == b || number[register] >= 0
             number[register] = @global.size
             @global << register
@@ -244,7 +235,7 @@ module Awsm::JIT
       live_in = Array.new(blocks.size) { BitSet.new(width) }
       blocks.each_with_index do |block, b|
         (block.first..block.last).each do |i|
-          Allocation.each_use(insts[i]) do |register|
+          insts[i].each_use do |register|
             n = number[register]
             live_in[b].add(n) if n >= 0 && !defined[b].includes?(n)
           end
@@ -315,7 +306,7 @@ module Awsm::JIT
         (block.first..block.last).each do |i|
           inst = insts[i]
           read = constraints[i].early_result? ? 2 * i + 1 : 2 * i
-          Allocation.each_use(inst) { |register| lengthen(register, read, weights[i]) }
+          inst.each_use { |register| lengthen(register, read, weights[i]) }
           lengthen(inst.dst, 2 * i + 1, weights[i]) if inst.dst >= 0
         end
       end

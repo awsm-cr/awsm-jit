@@ -14,4 +14,15 @@ describe Awsm::JIT::Lowering do
     Awsm::JIT::Lowering.lower(info, 1_u32, false).has_loop?.should be_true
     Awsm::JIT::Lowering.lower(info, 2_u32, false).has_loop?.should be_false
   end
+
+  it "does not let an instruction overwrite its own operands" do
+    info = module_info(<<-WAT)
+      (module
+        (func (param i32 i32 i32) (local.set 0 (select (local.get 0) (local.get 1) (local.get 2))))
+        (func (param v128 v128) (local.set 0 (v128.andnot (local.get 1) (local.get 0))))
+        (func (param i32 i32 i32) (local.set 0 (select (local.get 1) (local.get 1) (local.get 2)))))
+      WAT
+    lowered = (0_u32..2_u32).map { |index| Awsm::JIT::Lowering.lower(info, index, false) }
+    lowered.map { |function| function.insts.find!(&.op.early_result?).dst == 0 }.should eq [false, false, true]
+  end
 end

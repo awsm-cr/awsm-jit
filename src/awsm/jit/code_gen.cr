@@ -514,10 +514,8 @@ module Awsm::JIT
         inst.flag ? Allocation::Constraint::None : Allocation::Constraint::Clobbers
       when .helper?
         Allocation::Constraint::Clobbers
-      when .vector?, .shuffle?, .select?, .load_lane?, .table_get?, .array_get?, .type_test?
-        Allocation::Constraint::EarlyResult
       else
-        Allocation::Constraint::None
+        inst.op.early_result? ? Allocation::Constraint::EarlyResult : Allocation::Constraint::None
       end
     end
   end

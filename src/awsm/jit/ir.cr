@@ -113,6 +113,17 @@ module Awsm::JIT
 
       # Pays for imm units of work.
       Charge
+
+      # Whether generated code may write the result before it has read all
+      # operands, so that they must not share a register.
+      def early_result? : Bool
+        case self
+        when .vector?, .shuffle?, .select?, .load_lane?, .table_get?, .array_get?, .type_test?
+          true
+        else
+          false
+        end
+      end
     end
 
     # One instruction. Which fields matter depends on the `Op`.
@@ -129,7 +140,21 @@ module Awsm::JIT
       flag : Bool = false,
       # Position of the Wasm instruction, counting all of the function's
       # instructions in the order of the binary format.
-      position : UInt32 = 0_u32
+      position : UInt32 = 0_u32 do
+      # Yields the registers it reads.
+      def each_use(& : Int32 ->) : Nil
+        yield a if a >= 0
+        yield b if b >= 0
+        yield c if c >= 0
+        # The right operand of the comparison that decides a `Select`.
+        yield aux if op.select? && aux >= 0
+      end
+
+      def reads?(register : Int32) : Bool
+        each_use { |used| return true if used == register }
+        false
+      end
+    end
 
     # Target of a `TypeTest`.
     enum TestKind : UInt32
