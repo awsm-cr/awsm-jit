@@ -204,6 +204,19 @@ module Awsm::JIT
     private abstract def call_indirect(inst : IR::Inst, index : UInt32) : Nil
     private abstract def call_ref(inst : IR::Inst, function : UInt32) : Nil
     private abstract def call_helper(helper : Helper, base : Int32, imm : UInt64) : Nil
+
+    # Lane numbers in a vector, for each lane of a half.
+    private LANES = 0x0F0F0F0F0F0F0F0F_u64
+
+    # The register with all lanes that a shuffle takes, if there is just one.
+    private def only_source?(inst : IR::Inst) : Int32?
+      return inst.a if inst.a == inst.b
+      # The bit that is set for lanes of the second.
+      second = {inst.imm, inst.imm2}.map { |lanes| lanes & 0x1010101010101010_u64 }
+      return inst.a if second.all?(0_u64)
+      inst.b if second.all?(0x1010101010101010_u64)
+    end
+
     # Puts the high half of the product of *a* and *value* into *dst*.
     private abstract def multiply_high(dst : UInt32, a : UInt32, value : UInt64, signed : Bool) : Nil
 

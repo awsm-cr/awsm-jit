@@ -291,6 +291,10 @@ module Awsm::JIT
     end
 
     private def shuffle(inst : IR::Inst, dst : UInt32) : Nil
+      if source = only_source?(inst)
+        load_float_constant(IR::RegClass::Vector, V1, inst.imm & LANES, inst.imm2 & LANES)
+        return masm.tbl(dst, use(source, 0), V1, 1)
+      end
       a, b = use(inst.a, 0), use(inst.b, 1)
       masm.vmov(V0, a)
       masm.vmov(V1, b)

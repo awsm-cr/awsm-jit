@@ -552,6 +552,12 @@ module Awsm::JIT
     end
 
     private def shuffle(inst : IR::Inst, dst : UInt32) : Nil
+      if source = only_source?(inst)
+        copy(V0, use(source, 0))
+        load_float_constant(IR::RegClass::Vector, V1, inst.imm & LANES, inst.imm2 & LANES)
+        masm.sse38(0x00, V0, V1)
+        return copy(dst, V0)
+      end
       a, b = use(inst.a, 0), use(inst.b, 1)
       # A lane number with the highest bit set selects zero.
       load_float_constant(IR::RegClass::Vector, V1, lanes_below(inst.imm, 0), lanes_below(inst.imm2, 0))

@@ -37,14 +37,21 @@ module Awsm::JIT
 
     # Address of `Stub::Fault`, or zero before `install`.
     @@stub = 0_u64
-    @@installed = Atomic(Bool).new(false)
+    @@lock = Mutex.new
     # What handled these signals before: `SEGV` first, then `BUS`.
     @@previous = Pointer(LibC::Sigaction).null
 
-    # Starts to handle faults. Only the first call does something.
+    # Starts to handle faults. Only the first call does something, and others return
+    # after it is done.
     def self.install(stub : Void*) : Nil
       {% if flag?(:darwin) || flag?(:linux) %}
-        return if !ENABLED || @@installed.swap(true)
+        return unless ENABLED
+        @@lock.synchronize { install_once(stub) if @@stub == 0 }
+      {% end %}
+    end
+
+    private def self.install_once(stub : Void*) : Nil
+      {% if flag?(:darwin) || flag?(:linux) %}
         @@stub = stub.address
         @@previous = LibC.malloc(sizeof(LibC::Sigaction) * 2).as(LibC::Sigaction*)
         action = LibC::Sigaction.new
