@@ -110,7 +110,7 @@ Generated code checks operands explicitly, and leaves only the [bounds of memory
 
 `try_table` costs nothing until something is thrown. `CompiledFunction#handlers` and `#sites` tell the runtime which handler covers the instruction that made a call, and it walks the frames to find one.
 
-Calls and loop iterations use up a quantum. When it is spent, the code calls back so that other fibers can run. With metering, every instruction uses it up, and the same check also enforces the limit. Without metering a call and an iteration cost one unit for every 16 instructions of the function or loop, and at least one, so that other fibers wait for no longer when these are large. Only a function of up to 16 instructions without loops and calls costs nothing: it returns to code that pays for the call.
+Calls and loop iterations use up a quantum. When it is spent, the code calls back so that other fibers can run. With metering, every instruction uses it up, and the same check also enforces the limit. Without metering a call and an iteration cost one unit for every 64 instructions of the function or loop, and at least one, so that other fibers wait for no longer when these are large. Only a function of up to 16 instructions without loops and calls costs nothing: it returns to code that pays for the call.
 
 ## Trust
 

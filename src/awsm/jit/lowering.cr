@@ -93,6 +93,11 @@ module Awsm::JIT
     # Generated instructions that one unit of metered work pays for, at most.
     private MAX_WORK = 16
 
+    # Generated instructions that one unit pays for without metering. An iteration
+    # pays for all branches of a loop but takes few of them, and yields should not slow
+    # it down.
+    private CODE_PER_UNIT = 64
+
     # Instructions of the largest function that costs nothing to call.
     private FREE_LEAF = 16
 
@@ -149,7 +154,7 @@ module Awsm::JIT
     # is free: its callers pay for the call.
     private def pay_for_size(index : Int32, leaf : Bool = false) : Nil
       size = @function.insts.size - index
-      cost = leaf && size <= FREE_LEAF ? 0 : Math.max(1, size // MAX_WORK)
+      cost = leaf && size <= FREE_LEAF ? 0 : Math.max(1, size // CODE_PER_UNIT)
       @function.insts[index] = @function.insts[index].copy_with(imm: cost.to_u64)
     end
 
