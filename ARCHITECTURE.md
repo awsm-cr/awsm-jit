@@ -48,6 +48,10 @@ Other threads can grow a shared memory at any time, so the known size of memory 
 
 Atomic instructions check alignment, then bounds, and are sequentially consistent: `ldar`, `stlr` and loops of `ldaxr` and `stlxr` on AArch64, plain loads and locked instructions on x86-64. No pass removes or reorders them.
 
+## Shared objects
+
+Code for the shared-everything-threads proposal reads and writes globals, tables, structs and arrays that several threads use with the same instructions as shared memories, sequentially consistent whatever the ordering asked for. A new shared object is written completely before a barrier (`dmb ishst` on AArch64, nothing on x86-64) and only then becomes reachable. Vectors in mutable shared globals do not fit a register and go through helpers, which lock. Modules that do not use the proposal get the same code as without it.
+
 ## Speculative execution
 
 A processor may run past a check before it knows the outcome. So whatever a check protects also becomes harmless without a branch, with `csel` or `cmov` right after the jump to the trap, while the flags are the same:
