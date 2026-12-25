@@ -960,7 +960,7 @@ module Awsm::JIT
       end
       left = use(a)
       if b.constant? && b.reg_class.int?
-        emit_numeric(opcode, left, IR::IMM, b.low)
+        emit_numeric(opcode, left, IR::IMM, b.low) unless lower_division(opcode, left, b.low)
       else
         emit_numeric(opcode, left, use(b))
       end

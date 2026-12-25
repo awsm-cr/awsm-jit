@@ -3,6 +3,7 @@ require "./abi"
 require "./allocation"
 require "./faults"
 require "./lowering"
+require "./division"
 
 module Awsm::JIT
   # Processor architectures with a code generator.
@@ -113,6 +114,7 @@ module Awsm::JIT
       @accesses = [] of CompiledFunction::Site
       @deferred = [] of ->
       @traps = {} of {UInt32, UInt32} => Asm::Label
+      @constants = {} of {UInt64, UInt64} => Asm::Label
       @labels = Array(Asm::Label).new(@function.label_count) { masm.label }
     end
 
@@ -202,6 +204,9 @@ module Awsm::JIT
     private abstract def call_indirect(inst : IR::Inst, index : UInt32) : Nil
     private abstract def call_ref(inst : IR::Inst, function : UInt32) : Nil
     private abstract def call_helper(helper : Helper, base : Int32, imm : UInt64) : Nil
+    # Puts the high half of the product of *a* and *value* into *dst*.
+    private abstract def multiply_high(dst : UInt32, a : UInt32, value : UInt64, signed : Bool) : Nil
+
     # Pays for work, going to *slow* when the quantum is used up.
     private abstract def charge(cost : UInt64, slow : Asm::Label) : Nil
     private abstract def call_stub(stub : Stub) : Nil
@@ -242,12 +247,29 @@ module Awsm::JIT
         emit_trap(code, position)
       end
       emit_traps_end
+      emit_constants
       code = masm.finish
       handlers = @function.handlers.map do |handler|
         CompiledFunction::Handler.new(handler.from, handler.to, masm.offset_of(@labels[handler.label]).to_u32)
       end
       CompiledFunction.new(@function.index, code, @sites, handlers, @accesses, saved_quantum)
     end
+
+    # Label of data after the code that holds both numbers.
+    private def constant_label(low : UInt64, high : UInt64) : Asm::Label
+      @constants[{low, high}] ||= masm.label
+    end
+
+    private def emit_constants : Nil
+      return if @constants.empty?
+      masm.align(16)
+      @constants.each do |numbers, label|
+        masm.bind(label)
+        numbers.each { |number| emit_number(number) }
+      end
+    end
+
+    private abstract def emit_number(value : UInt64) : Nil
 
     private def load_initial_locals : Nil
       @function.local_count.times do |local|
@@ -478,6 +500,9 @@ module Awsm::JIT
         translate_reload(inst)
       in .numeric?
         translate_numeric(inst)
+      in .multiply_high?
+        a = use(inst.a, 0)
+        define(inst.dst) { |dst| multiply_high(dst, a, inst.imm, inst.flag) }
       in .select?
         reg_class = @registers[inst.dst].reg_class
         a, b = use(inst.a, 0), use(inst.b, 1)

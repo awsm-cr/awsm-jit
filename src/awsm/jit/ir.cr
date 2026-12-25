@@ -67,6 +67,8 @@ module Awsm::JIT
 
       # dst = a `code` b, for a numeric instruction.
       Numeric
+      # dst = high half of a * imm, both with 64 bits, which are signed if `flag`.
+      MultiplyHigh
       # dst = comparison `code` of `c` and `aux` holds ? a : b. `flag` inverts.
       Select
       # A vector instruction; `aux` is its lane.

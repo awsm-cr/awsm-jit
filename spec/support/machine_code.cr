@@ -70,7 +70,11 @@ struct AArch64Decoder
   # Yields every instruction and its offset.
   def each(& : MachineInstruction, Int32 ->) : Nil
     words = @code.unsafe_slice_of(UInt32)
+    # Constants follow the code.
+    finish = words.size
     words.each_with_index do |word, i|
+      break if i >= finish
+      finish = Math.min(finish, i + signed(field(word, 5, 19), 19).to_i32) if word & 0x3f000000 == 0x1c000000
       inst = decode(word)
       inst.target = 4 * (i + distance(word, inst)) if inst.kind.branch? || inst.kind.jump?
       yield inst, 4 * i
@@ -115,6 +119,8 @@ struct AArch64Decoder
       MachineInstruction.new(:compute, word.bit(29) == 1 && rd == ZERO ? -1 : rd, [rn], sets_flags: word.bit(29) == 1, addend: addend)
     when word & 0xffe0fc00 == 0x8b204000 || word & 0xffe0fc00 == 0x8b000000 # add, of the low half or all
       MachineInstruction.new(:compute, rd, [rn, rm], addend: 0_i64, narrow: word.bit(21) == 1)
+    when word & 0xff8003e0 == 0xb20003e0 # orr with xzr, which moves a constant
+      MachineInstruction.new(:constant, rd, addend: bitmask(word))
     when word & 0x1f800000 == 0x12000000
       flags = field(word, 29, 2) == 3
       MachineInstruction.new(:compute, flags && rd == ZERO ? -1 : rd, [rn], sets_flags: flags)
@@ -136,6 +142,16 @@ struct AArch64Decoder
   end
 
   # movn, movz or movk
+  # The immediate of a 64-bit logical instruction: a run of ones, rotated and
+  # repeated.
+  private def bitmask(word : UInt32) : Int64
+    rotation, ones = field(word, 16, 6), field(word, 10, 6)
+    size = word.bit(22) == 1 ? 64 : 1 << (31 - (~ones & 0x3f).leading_zeros_count)
+    run = (1_u64 << ((ones & (size - 1)) + 1)) - 1
+    element = (0...size).sum(0_u64) { |i| run.bit((i + rotation) % size).to_u64 << i }
+    (0...64 // size).reduce(0_u64) { |all, i| all | element << (i * size) }.to_i64!
+  end
+
   private def constant(word : UInt32) : MachineInstruction
     shift = 16 * field(word, 21, 2)
     value = field(word, 5, 16).to_u64 << shift
@@ -196,12 +212,18 @@ class X86Decoder
   @offset = 0_i64
   @distance = 0_i64
 
+  # Where constants begin, which follow the code.
+  @finish : Int32
+  # Whether the memory operand is relative to the program counter.
+  @relative = false
+
   def initialize(@code : Bytes)
+    @finish = @code.size
   end
 
   # Yields every instruction and its offset.
   def each(& : MachineInstruction, Int32 ->) : Nil
-    while @at < @code.size
+    while @at < @finish
       start = @at
       inst = decode
       # Jumps end with their distance.
@@ -227,6 +249,7 @@ class X86Decoder
     @reg = ((byte >> 3) & 7).to_i32 | (@rex & 4).to_i32 << 1
     @rm, @base, @index, @scale, @offset = nil, -1, -1, 1, 0_i64
     extension = (@rex & 1).to_i32 << 3
+    @relative = false
     return @rm = low | extension if mod == 3
     if low == 4
       sib = byte()
@@ -235,7 +258,8 @@ class X86Decoder
       @index = index unless index == 4
       @scale = 1 << (sib >> 6)
     end
-    if low == 5 && mod == 0
+    @relative = low == 5 && mod == 0
+    if @relative
       @offset = immediate(4)
     else
       @base = low | extension
@@ -366,6 +390,7 @@ class X86Decoder
     when 0x3a                   then byte; modrm; immediate(1); compute(@rm || -1, [] of Int32, flags: false)
     when 0x10..0x17, 0x28..0x2f, 0x50..0x7f, 0xc2, 0xc4..0xc6, 0xd0..0xff
       modrm
+      @finish = Math.min(@finish, @at + @offset.to_i32) if @relative
       immediate(1) if 0x70 <= opcode <= 0x73 || 0xc4 <= opcode <= 0xc6 || opcode == 0xc2
       dst = case opcode
             when 0x2c, 0x2d, 0x50, 0xc5, 0xd7 then @reg

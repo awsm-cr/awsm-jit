@@ -109,7 +109,7 @@ describe "Shared everything" do
   it "keeps the numbers of helpers and stubs that other code uses" do
     Awsm::JIT::Helper::MemoryNotify.value.should eq 28
     Awsm::JIT::Stub::CallOther.table_index.should eq 29
-    taken = Awsm::JIT::Helper.values.map(&.value) + Awsm::JIT::Stub.values.map(&.table_index)
+    taken = Awsm::JIT::Helper.values.map(&.value) + Awsm::JIT::Stub.values.reject(&.fault?).map(&.table_index)
     taken.sort.should eq (0...Awsm::JIT::Helper.table_size).to_a
   end
 end

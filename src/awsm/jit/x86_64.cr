@@ -75,6 +75,8 @@ module Awsm::JIT
         when 0x74..0x78, 0x86..0x8A then inst.b >= 0 ? RCX_BIT : 0_u32
         else                             0_u32
         end
+      when .multiply_high?
+        1_u32 << 2
       when .label?, .catch?, .jump?, .branch_compare?, .branch_table?, .return?, .trap?, .trap_unless?, .guard?, .move?,
            .const?, .const_vector?, .spill?, .reload?, .select?, .shuffle?, .load?, .load_lane?, .store_lane?, .memory_size?,
            .fence?, .pause?, .publish?, .global_get?, .global_set?, .table_get?, .table_set?, .table_size?,
@@ -321,15 +323,23 @@ module Awsm::JIT
 
     private def load_float_constant(reg_class : IR::RegClass, dst : UInt32, low : UInt64, high : UInt64) : Nil
       return p66(0xEF, dst, dst) if low == 0 && high == 0
-      masm.mov_imm(T0, low)
-      p66(0x6E, dst, T0, wide: true) # movq
-      return if high == 0 || !reg_class.vector?
-      if low == high
-        p66(0x6C, dst, dst) # punpcklqdq
+      if reg_class.vector?
+        masm.sse_label(Prefix::None, 0x28, dst, constant_label(low, high)) # movaps
       else
-        masm.mov_imm(T0, high)
-        masm.sse3a(0x22, dst, T0, 1, wide: true) # pinsrq
+        masm.sse_label(Prefix::F3, 0x7E, dst, constant_label(low, 0_u64)) # movq
       end
+    end
+
+    private def emit_number(value : UInt64) : Nil
+      masm.dword(value)
+      masm.dword(value >> 32)
+    end
+
+    private def multiply_high(dst : UInt32, a : UInt32, value : UInt64, signed : Bool) : Nil
+      masm.mov(true, RAX, a)
+      masm.mov_imm(T0, value)
+      signed ? masm.imul_wide(T0) : masm.mul_wide(T0)
+      masm.mov(true, dst, RDX)
     end
 
     private def load_instance(dst : UInt32, offset : Int32) : Nil

@@ -48,9 +48,10 @@ describe "Atomic instructions" do
     end
   end
 
-  # The size of a shared memory that generated code knows can be out of date.
+  # The size of a shared memory that generated code knows can be out of date. Atomic
+  # accesses do not leave the check to the processor.
   it "check again before an access to a shared memory is out of bounds" do
-    code = "(param i32) (drop (i32.load (local.get 0)))"
+    code = "(param i32) (drop (i32.atomic.load (local.get 0)))"
     ARCHITECTURES.each do |architecture|
       plain = generate(architecture, shared(code, "(memory 1 1)")).code.size
       generate(architecture, shared(code)).code.size.should be > plain

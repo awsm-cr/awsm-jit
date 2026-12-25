@@ -107,13 +107,23 @@ module Awsm::JIT
 
     private def load_float_constant(reg_class : IR::RegClass, dst : UInt32, low : UInt64, high : UInt64) : Nil
       return masm.vzero(dst) if low == 0 && high == 0
-      masm.mov_imm(T0, low)
-      return masm.fmov_from_int(true, dst, T0) unless reg_class.vector?
-      return masm.dup(3, dst, T0) if low == high
-      masm.fmov_from_int(true, dst, T0)
-      return if high == 0
-      masm.mov_imm(T0, high)
-      masm.ins(3, dst, 1, T0)
+      vector = reg_class.vector?
+      # One instruction is enough for numbers with few digits.
+      if (!vector || low == high) && (0..3).count { |i| low >> (16 * i) & 0xFFFF != 0 } == 1
+        masm.mov_imm(T0, low)
+        return vector ? masm.dup(3, dst, T0) : masm.fmov_from_int(true, dst, T0)
+      end
+      masm.ldr_label(vector, dst, constant_label(low, vector ? high : 0_u64))
+    end
+
+    private def emit_number(value : UInt64) : Nil
+      masm.word(value.to_u32!)
+      masm.word((value >> 32).to_u32!)
+    end
+
+    private def multiply_high(dst : UInt32, a : UInt32, value : UInt64, signed : Bool) : Nil
+      masm.mov_imm(T0, value)
+      signed ? masm.smulh(dst, a, T0) : masm.umulh(dst, a, T0)
     end
 
     private def load_instance(dst : UInt32, offset : Int32) : Nil
