@@ -143,9 +143,11 @@ module Awsm::JIT
       getter function : CompiledFunction
       # Position of the instruction that made the call.
       getter position : UInt32
+      # The module of the function.
+      getter module : AST::Module
       @start : UInt64
 
-      protected def initialize(@function, @position, @start)
+      protected def initialize(@function, @position, @start, @module)
       end
 
       # Address of the innermost handler for exceptions thrown at *position*.
@@ -171,7 +173,7 @@ module Awsm::JIT
       offset = address - placed.start
       sites = placed.function.sites
       site = sites.bsearch { |candidate| candidate.offset >= offset }
-      Location.new(placed.function, site && site.offset == offset ? site.position : 0_u32, placed.start)
+      Location.new(placed.function, site && site.offset == offset ? site.position : 0_u32, placed.start, @info.module)
     end
   end
 

@@ -64,5 +64,6 @@ describe Awsm::JIT::ModuleCode do
     location = Awsm::JIT::ModuleCode.find(start + site.offset).not_nil!
     location.function.index.should eq 0
     location.position.should eq 1
+    location.module.should be(info.module)
   end
 end

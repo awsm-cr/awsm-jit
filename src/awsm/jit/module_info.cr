@@ -15,6 +15,9 @@ module Awsm::JIT
 
     @struct_layouts : Array(StructLayout?)
 
+    # The module itself.
+    getter module : AST::Module
+
     # *mod* must be valid.
     def initialize(@module : AST::Module, @types : Types::ResolvedTypes)
       spaces = AST::IndexSpaces.new(@module)
