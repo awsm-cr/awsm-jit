@@ -17,6 +17,7 @@ jobs:
   test:
     name: Specs
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: crystal-lang/install-crystal@v1
