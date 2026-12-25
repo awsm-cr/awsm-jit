@@ -866,8 +866,7 @@ module Awsm::JIT
         base = T1
       end
       ending = inst.imm &+ size
-      key = {inst.a, inst.aux}
-      if inst.imm <= UInt32::MAX && (@checked[key]? || 0_u64) >= ending
+      if inst.imm <= UInt32::MAX && checked?(inst.a, inst.aux, ending)
         masm.load(true, T1, Mem.new(T1)) if inst.aux != 0
         return Mem.new(base, inst.imm.to_i32, address) if inst.imm <= Int32::MAX
         masm.mov_imm(T0, inst.imm)
@@ -891,7 +890,7 @@ module Awsm::JIT
       masm.alu(Alu::Cmp, true, T0, size_at)
       jump_if(Cond::A, out_of_bounds)
       masm.load(true, T1, Mem.new(T1)) if inst.aux != 0
-      @checked[key] = ending if inst.imm <= UInt32::MAX
+      @checked[inst.a] = Checked.new(inst.aux, ending) if inst.imm <= UInt32::MAX
       return Mem.new(base, inst.imm.to_i32, address) if inst.imm <= Int32::MAX
       Mem.new(base, -size, T0)
     end

@@ -9,7 +9,7 @@ module Awsm::JIT
   # Version of the generated code and of everything it relies on: the layout of
   # what it accesses, its calling conventions, stubs and helpers. Must increase
   # with every change to them, because code is kept in caches.
-  ABI_VERSION = 3
+  ABI_VERSION = 4
 
   # When functions are optimized.
   enum Tier
@@ -130,12 +130,18 @@ module Awsm::JIT
       if address = @lock.read { @regions.last? }.try(&.write(code))
         return address
       end
-      region = Asm::ExecutableRegion.new
+      region = new_region
       header = object_id
       region.write_header(pointerof(header).as(UInt8*).to_slice(8))
       address = region.write(code) || raise CompilationError.new("Function is too large to compile")
       @lock.write { @regions << region }
       address
+    end
+
+    private def new_region : Asm::ExecutableRegion
+      Asm::ExecutableRegion.new
+    rescue error : Asm::MemoryError
+      raise CompilationError.new("No memory for code: #{error.message}")
     end
 
     # A return address in compiled code.

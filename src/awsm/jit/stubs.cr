@@ -161,6 +161,7 @@ module Awsm::JIT
         call_helper(Helper::Unwind)
         abandon = masm.label
         masm.cbz(false, 0, abandon)
+        load_context(QUANTUM, offsetof(Abi::Context, @quantum))
         load_context(T0, offsetof(Abi::Context, @resume_frame))
         load_context(T1, offsetof(Abi::Context, @resume_code))
         masm.mov_sp(SP, T0)

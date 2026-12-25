@@ -30,6 +30,11 @@ module Awsm::JIT
 
     @masm = Asm::AArch64.new
 
+    # With *far*, conditional branches reach further than 1 MiB.
+    def initialize(mod : ModuleInfo, function : IR::Function, optimize : Bool, @far : Bool = false)
+      super(mod, function, optimize)
+    end
+
     private getter masm
 
     private def int_registers : Array(UInt32)
@@ -211,10 +216,9 @@ module Awsm::JIT
     end
 
     private def emit_jump_if(test : Test, label : Asm::Label) : Nil
-      if @function.insts.size < 20_000
+      unless @far
         masm.b_cond(Cond.new(test.cond), label)
       else
-        # Conditional branches only reach 1 MiB.
         over = masm.label
         masm.b_cond(Cond.new(test.cond).invert, over)
         masm.b(label)
@@ -403,7 +407,10 @@ module Awsm::JIT
       add_constant(2_u32, FRAME, base.to_u64 * 8)
       masm.mov_imm(3, imm)
       load_table(T1, helper.value)
+      # Helpers charge for work that depends on their operands.
+      masm.str(QUANTUM, CONTEXT, offsetof(Abi::Context, @quantum).to_i64)
       masm.blr(T1)
+      masm.ldr(QUANTUM, CONTEXT, offsetof(Abi::Context, @quantum).to_i64)
       masm.cmp_imm(false, 0, 0_u64)
       emit_jump_if(Test.new(Cond::NE.value), trap_label(TrapCode::Pending))
       return unless helper.resizes_memory?
@@ -702,8 +709,7 @@ module Awsm::JIT
         base = limit = T1
       end
       ending = inst.imm &+ size
-      key = {inst.a, inst.aux}
-      if inst.imm <= UInt32::MAX && (@checked[key]? || 0_u64) >= ending
+      if inst.imm <= UInt32::MAX && checked?(inst.a, inst.aux, ending)
         masm.ldr(T1, T1) if inst.aux != 0
         return Address.new(base, address, 0_i64) if inst.imm == 0
         masm.add(true, T0, base, address)
@@ -733,7 +739,7 @@ module Awsm::JIT
         masm.cmp(true, T0, limit)
       end
       emit_jump_if(Test.new(Cond::HI.value), out_of_bounds)
-      @checked[key] = ending if inst.imm <= UInt32::MAX
+      @checked[inst.a] = Checked.new(inst.aux, ending) if inst.imm <= UInt32::MAX
       return Address.new(base, address, 0_i64) if inst.imm == 0
       masm.add(true, T0, T0, base)
       Address.new(T0, nil, -size.to_i64)

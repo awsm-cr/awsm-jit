@@ -48,6 +48,9 @@ module Awsm::JIT
   # only know how to encode operations on machine registers. By convention no
   # machine register survives a call, except those with a fixed role.
   abstract class CodeGen
+    # The first *size* bytes from an address exist in *memory*.
+    private record Checked, memory : Int32, size : UInt64
+
     # Outcome of a comparison, for the instructions that depend on it.
     record Test, cond : UInt32, unordered : Int32 = 0
 
@@ -55,9 +58,16 @@ module Awsm::JIT
     # registers; otherwise the code counts its calls and asks to be optimized.
     def self.generate(architecture : Architecture, mod : ModuleInfo, function : IR::Function, optimize : Bool) : CompiledFunction
       case architecture
-      in .a_arch64? then AArch64.new(mod, function, optimize).generate
-      in .x86_64?   then X86_64.new(mod, function, optimize).generate
+      in .a_arch64?
+        begin
+          AArch64.new(mod, function, optimize).generate
+        rescue Asm::EncodingError
+          AArch64.new(mod, function, optimize, far: true).generate
+        end
+      in .x86_64? then X86_64.new(mod, function, optimize).generate
       end
+    rescue error : Asm::EncodingError
+      raise CompilationError.new("Function is too large to compile: #{error.message}")
     end
 
     @layout : InstanceLayout
@@ -82,8 +92,8 @@ module Awsm::JIT
       @inst = @function.insts[0]
       # Registers whose slot holds the same value.
       @clean = Set(Int32).new
-      # Bytes from each address, by register and memory, that are in bounds.
-      @checked = {} of {Int32, Int32} => UInt64
+      # What is known to be in bounds, by the register with the address.
+      @checked = {} of Int32 => Checked
       @sites = [] of CompiledFunction::Site
       @deferred = [] of ->
       @traps = {} of {UInt32, UInt32} => Asm::Label
@@ -248,6 +258,13 @@ module Awsm::JIT
       masm.bind(resume)
     end
 
+    # Whether *size* bytes from the address in *register* are in bounds because
+    # an earlier access was.
+    private def checked?(register : Int32, memory : Int32, size : UInt64) : Bool
+      known = @checked[register]?
+      !known.nil? && known.memory == memory && known.size >= size
+    end
+
     # :section: Locations
 
     private def slot_of(register : Int32) : Int32
@@ -277,7 +294,7 @@ module Awsm::JIT
         yield scratch
         store_slot(reg_class, scratch, slot_of(register))
       end
-      @checked.reject! { |key, _| key[0] == register } unless @checked.empty?
+      @checked.delete(register)
     end
 
     # :section: Translation
@@ -444,14 +461,14 @@ module Awsm::JIT
         end
       else
         store_slot(reg_class, @locations[inst.a].to_u32, slot_of(inst.dst))
-        @checked.reject! { |key, _| key[0] == inst.dst }
+        @checked.delete(inst.dst)
       end
     end
 
     private def translate_constant(inst : IR::Inst) : Nil
       if @locations[inst.dst] < 0
         store_slot_constant(slot_of(inst.dst), inst.imm)
-        @checked.reject! { |key, _| key[0] == inst.dst }
+        @checked.delete(inst.dst)
       elsif @registers[inst.dst].reg_class.fp?
         define(inst.dst) { |dst| load_float_constant(IR::RegClass::Float, dst, inst.imm, 0_u64) }
       else
