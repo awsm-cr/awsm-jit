@@ -612,6 +612,7 @@ module Awsm::JIT
       charge = @charge
       lower_body(inst.body)
       pay_for_size(charge) unless @metered
+      @function.insts[charge] = @function.insts[charge].copy_with(imm2: (@function.insts.size - charge).to_u64)
       @blocks.pop
     end
 

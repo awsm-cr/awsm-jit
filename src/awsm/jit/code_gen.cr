@@ -63,6 +63,9 @@ module Awsm::JIT
     # The first *size* bytes from an address exist in *memory*.
     private record Checked, memory : Int32, size : UInt64
 
+    # What optimizing even the smallest function takes, in instructions.
+    private FIXED_COST = 40
+
     # Outcome of a comparison, for the instructions that depend on it.
     record Test, cond : UInt32, unordered : Int32 = 0
 
@@ -228,9 +231,9 @@ module Awsm::JIT
 
     # Pays for work, going to *slow* when the quantum is used up.
     private abstract def charge(cost : UInt64, slow : Asm::Label) : Nil
-    # Counts a call or an iteration of baseline code, going to *slow* when there were
-    # enough to optimize the function.
-    private abstract def count_down(slow : Asm::Label) : Nil
+    # Counts a call or an iteration of baseline code that is about to run *size*
+    # instructions, going to *slow* when there were enough to optimize the function.
+    private abstract def count_down(size : Int32, slow : Asm::Label) : Nil
     private abstract def call_stub(stub : Stub) : Nil
     # The register with the argument of a stub.
     private abstract def stub_argument : UInt32
@@ -761,15 +764,15 @@ module Awsm::JIT
           nil
         end
       end
-      count_iteration(index) if inst.flag && !@optimize
+      count_iteration(index, inst.imm2.to_i32) if inst.flag && !@optimize
     end
 
     # Goes on with optimized code if there were enough iterations. The number of the
     # function and that of the instruction say where.
-    private def count_iteration(index : Int32) : Nil
+    private def count_iteration(index : Int32, size : Int32) : Nil
       function = @function.index
       defer do |slow, resume|
-        count_down(slow)
+        count_down(size, slow)
         @deferred << -> do
           masm.bind(slow)
           masm.mov_imm(stub_argument, function.to_u64 | index.to_u64 << 32)
@@ -778,6 +781,12 @@ module Awsm::JIT
           nil
         end
       end
+    end
+
+    # What running *size* instructions counts, compared to what it takes to optimize the
+    # function. That is proportional to its size, except for very small ones.
+    private def share(size : Int32) : Int32
+      Math.max(1_i64, ModuleCode::RUN.to_i64 * size // (@function.insts.size + FIXED_COST)).to_i32
     end
 
     # What `Allocation` must respect around an instruction.

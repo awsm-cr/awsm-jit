@@ -453,7 +453,7 @@ module Awsm::JIT
       end
       return load_quantum if @optimize
       defer do |slow, resume|
-        count_down(slow)
+        count_down(@function.insts.size, slow)
         index = @function.index
         @deferred << -> do
           masm.bind(slow)
@@ -469,10 +469,10 @@ module Awsm::JIT
       T1
     end
 
-    private def count_down(slow : Asm::Label) : Nil
+    private def count_down(size : Int32, slow : Asm::Label) : Nil
       countdown = @layout.function(@function.index) + offsetof(Abi::Function, @countdown)
-      masm.alu_imm(Alu::Sub, false, Mem.new(INSTANCE, countdown), 1)
-      masm.jcc(Cond::E, slow)
+      masm.alu_imm(Alu::Sub, false, Mem.new(INSTANCE, countdown), share(size))
+      masm.jcc(Cond::LE, slow)
     end
 
     # Finds a register that no value and no instruction uses.

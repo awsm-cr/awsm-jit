@@ -208,7 +208,7 @@ module Awsm::JIT
       end
       return if @optimize
       defer do |slow, resume|
-        count_down(slow)
+        count_down(@function.insts.size, slow)
         index = @function.index
         @deferred << -> do
           masm.bind(slow)
@@ -224,12 +224,12 @@ module Awsm::JIT
       T1
     end
 
-    private def count_down(slow : Asm::Label) : Nil
+    private def count_down(size : Int32, slow : Asm::Label) : Nil
       countdown = @layout.function(@function.index) + offsetof(Abi::Function, @countdown)
       access(2, 1_u32, T1, INSTANCE, countdown.to_i64)
-      masm.subs_imm(false, T1, T1, 1_u64)
+      masm.subs_imm(false, T1, T1, share(size).to_u64)
       access(2, 0_u32, T1, INSTANCE, countdown.to_i64)
-      emit_jump_if(Test.new(Cond::EQ.value), slow)
+      emit_jump_if(Test.new(Cond::LE.value), slow)
     end
 
     private def defer_stub(slow, resume, stub : Stub) : Nil

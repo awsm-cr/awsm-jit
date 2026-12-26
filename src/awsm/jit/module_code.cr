@@ -1,5 +1,6 @@
 require "sync/rw_lock"
 require "./stubs"
+require "./optimizer"
 
 module Awsm::JIT
   # Raised when a function exceeds what the compiler can encode.
@@ -9,13 +10,17 @@ module Awsm::JIT
   # Version of the generated code and of everything it relies on: the layout of
   # what it accesses, its calling conventions, stubs and helpers. Must increase
   # with every change to them, because code is kept in caches.
-  ABI_VERSION = 10
+  ABI_VERSION = 11
 
   # When functions are optimized.
   enum Tier
-    # When they have been called often, or were in a loop for long. That continues with
-    # the optimized code.
+    # When they have run for long enough to be worth it. Another thread optimizes them
+    # meanwhile, those first that run most. Loops that are running continue with the
+    # optimized code.
     Automatic
+    # The same, but the program waits for it. What is compiled and when only depends on
+    # what the program does.
+    Synchronous
     # Never.
     Baseline
     # Before they first run.
@@ -74,13 +79,27 @@ module Awsm::JIT
       end
     end
 
-    # Calls and iterations of loops after which a function is optimized.
-    OPTIMIZE_AFTER = 3000
+    # How often a function runs from start to end before it is optimized. Iterations of
+    # a loop count as much of that as the loop is of the function.
+    OPTIMIZE_AFTER = 300
+
+    # What running once from start to end takes from the countdown of a function. It must
+    # fit into an instruction.
+    RUN = 4095
+
+    # Heat of functions that cannot be optimized.
+    private GIVEN_UP = 1_u32 << 31
 
     # :nodoc:
-    # The same for instances that are made from now on. Tests lower it, so that
-    # programs change tiers all the time.
+    # The same as `OPTIMIZE_AFTER` for instances that are made from now on. Tests lower
+    # it, so that programs change tiers all the time.
     class_property optimize_after : Int32 = OPTIMIZE_AFTER
+
+    # :nodoc:
+    # Where the countdown of a function begins.
+    def self.countdown : Int32
+      optimize_after * RUN
+    end
 
     getter info : ModuleInfo
     # Whether every instruction is charged for.
@@ -89,6 +108,8 @@ module Awsm::JIT
 
     @optimized : Array(Atomic(UInt64))
     @baseline : Array(Atomic(UInt64))
+    # How often functions were worth optimizing while they were not.
+    @heat : Slice(Atomic(UInt32))
 
     def initialize(@info : ModuleInfo, @metered : Bool = false, @tier : Tier = Tier::Automatic)
       @lock = Sync::RWLock.new
@@ -96,6 +117,7 @@ module Awsm::JIT
       count = @info.functions.size
       @optimized = Array.new(count) { Atomic(UInt64).new(0_u64) }
       @baseline = Array.new(count) { Atomic(UInt64).new(0_u64) }
+      @heat = Slice.new(count) { Atomic(UInt32).new(0_u32) }
       @lazy = 0_u64
       @lazy_offsets = [] of Int32
       Faults.install(Stubs.address(Stub::Fault))
@@ -136,6 +158,24 @@ module Awsm::JIT
       ready = @optimized[index].get(:acquire)
       return Pointer(Void).new(ready) unless ready == 0
       place(Lowering.lower(@info, index.to_u32, metered?), index, optimize: true)
+    end
+
+    # :nodoc:
+    # Has a function optimized on another thread, which then changes *function*, a
+    # reference to it. The more often this is called, the sooner. Returns false if the
+    # caller has to use `#optimize` or `#enter_loop`, because the function was optimized
+    # already or there is no such thread.
+    def optimize_later(index : Int32, function : Abi::Function*) : Bool
+      return false unless Optimizer::AVAILABLE && @tier.automatic?
+      return false unless @optimized[index].get(:acquire) == 0
+      heat = (@heat.to_unsafe + index).value.add(1_u32) + 1
+      Optimizer.add(self, index, function, heat.trailing_zeros_count.to_i32) if heat < GIVEN_UP && heat.popcount == 1
+      true
+    end
+
+    # Makes `#optimize_later` ignore a function.
+    protected def give_up(index : Int32) : Nil
+      (@heat.to_unsafe + index).value.set(GIVEN_UP)
     end
 
     # Address in the optimized code of a function where its baseline code continues,

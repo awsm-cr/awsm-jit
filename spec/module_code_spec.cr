@@ -11,6 +11,14 @@ private def code(tier : Awsm::JIT::Tier) : Awsm::JIT::ModuleCode
   Awsm::JIT::ModuleCode.new(module_info(SOURCE), tier: tier)
 end
 
+private def wait_until(& : -> Bool) : Nil
+  deadline = Time.instant + 10.seconds
+  until yield
+    fail "took too long" if Time.instant > deadline
+    sleep 1.millisecond
+  end
+end
+
 describe Awsm::JIT::ModuleCode do
   it "compiles a function once and remembers the result" do
     Awsm::JIT::Tier.each do |tier|
@@ -55,6 +63,61 @@ describe Awsm::JIT::ModuleCode do
       (entry - optimized).should be > 0
     end
     code.enter_loop(0, charges[0] + 1).should be_nil
+  end
+
+  it "optimizes on another thread" do
+    code = code(:automatic)
+    baseline = code.compile(1)
+    function = Pointer(Awsm::JIT::Abi::Function).malloc(1)
+    function.value.code = baseline
+    function.value.countdown = 1000
+    code.optimize_later(1, function).should be_true
+    wait_until { function.value.countdown == 0 }
+    function.value.code.should eq code.entry(1)
+    function.value.code.should_not eq baseline
+    code.optimize_later(1, function).should be_false
+  end
+
+  it "optimizes functions once, however often and on however many threads it is asked to" do
+    codes = Array.new(50) { code(:automatic) }
+    functions = codes.map { Pointer(Awsm::JIT::Abi::Function).malloc(2) }
+    context = Fiber::ExecutionContext::Parallel.new("ask", 4)
+    done = Channel(Nil).new
+    4.times do
+      context.spawn do
+        codes.zip(functions) { |code, cells| 100.times { |i| code.optimize_later(1 + i % 2, cells + i % 2) } }
+        done.send(nil)
+      end
+    end
+    4.times { done.receive }
+    codes.zip(functions) do |code, cells|
+      2.times do |i|
+        wait_until { !cells[i].code.null? }
+        cells[i].code.should eq code.optimize(1 + i)
+      end
+    end
+  end
+
+  it "does not try again to optimize what it cannot" do
+    # Not validated, so that it fails.
+    mod = Awsm::Text::Parser.parse(%[(module (func) (func (result i32) (i32.const 1)))])
+    info = Awsm::JIT::ModuleInfo.new(mod, Awsm::Validation::Validator.validate(mod))
+    mod.functions[0].body.clear
+    mod.functions[0].body << Awsm::AST::VarInstruction.new(Awsm::AST::Opcode::LocalGet, 7_u32)
+    code = Awsm::JIT::ModuleCode.new(info)
+    cells = Pointer(Awsm::JIT::Abi::Function).malloc(2)
+    10.times { code.optimize_later(0, cells).should be_true }
+    code.optimize_later(1, cells + 1)
+    # The thread keeps going.
+    wait_until { !cells[1].code.null? }
+    cells[0].code.null?.should be_true
+    code.optimize_later(0, cells).should be_true
+  end
+
+  it "leaves it to the caller to optimize unless the tier is automatic" do
+    {Awsm::JIT::Tier::Synchronous, Awsm::JIT::Tier::Baseline, Awsm::JIT::Tier::Optimized}.each do |tier|
+      code(tier).optimize_later(1, Pointer(Awsm::JIT::Abi::Function).malloc(1)).should be_false
+    end
   end
 
   it "stays in baseline code if nothing else is wanted" do

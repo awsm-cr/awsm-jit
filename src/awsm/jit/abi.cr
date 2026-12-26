@@ -27,7 +27,8 @@ module Awsm::JIT
       # The Crystal object behind a host function.
       host : Void*
       index : UInt32
-      # Calls and iterations of loops left until optimized compilation.
+      # What calls and iterations of loops may still count until the function is
+      # optimized, see `ModuleCode::RUN`.
       countdown : Int32
     end
 
@@ -109,6 +110,22 @@ module Awsm::JIT
       # Those of the calling thread in the store. They may lack globals that this
       # thread has not used yet, and then have to be enlarged.
       thread_locals : ThreadLocals*
+    end
+  end
+
+  # :nodoc:
+  #
+  # Changes function references that other threads may be using.
+  module FunctionReference
+    # Makes calls run *code*.
+    def self.set_code(function : Abi::Function*, code : Void*) : Nil
+      address = function.as(UInt8*) + offsetof(Abi::Function, @code)
+      Atomic::Ops.store(address.as(UInt64*), code.address, :release, true)
+    end
+
+    def self.set_countdown(function : Abi::Function*, value : Int32) : Nil
+      address = function.as(UInt8*) + offsetof(Abi::Function, @countdown)
+      Atomic::Ops.store(address.as(Int32*), value, :monotonic, true)
     end
   end
 

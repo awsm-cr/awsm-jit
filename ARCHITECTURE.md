@@ -13,9 +13,15 @@ The IR is the same for both tiers; they differ in where values live.
 - **Baseline** keeps every value in its stack slot. Compiling is a single pass.
 - **Optimized** runs `Allocation` first, which gives values machine registers.
 
-With `Tier::Automatic`, functions compile to baseline code when they are first called. Each has a counter that calls and iterations of its loops decrease, and is optimized after 3000 of them (`ModuleCode::OPTIMIZE_AFTER`). Optimizing a function takes two to three times as long as compiling it to baseline code, and most functions of a program never become hot, so programs that end soon spend their time running.
+With `Tier::Automatic`, functions compile to baseline code when they are first called, and are optimized when they have run for long enough to be worth it. Optimizing a function takes two to three times as long as compiling it to baseline code, and most functions of a program never become hot, so programs that end soon spend their time running.
 
-A loop may never end, so it does not wait for the next call. Both tiers have the same frame layout, and optimized code can already continue in a loop from what is in the frame, because it writes everything there before other fibers run. When the counter of baseline code runs out in a loop, the stub `EnterLoop` optimizes the function and jumps to that place.
+What it takes to optimize a function is proportional to its size, and what that saves is proportional to the instructions that run. So the two are compared. Each reference to a function has a countdown, which begins with 300 runs from start to end (`ModuleCode::OPTIMIZE_AFTER`). A call takes one run from it, and an iteration of a loop as much of one as the loop is of the function. Very small functions count less, since even they take some time to optimize.
+
+When the countdown ends, the function becomes a candidate for the `Optimizer`, a thread that all modules of the process share, and the program goes on in baseline code. Each time the countdown ends again, the function has proven to be worth more: its priority is the number of times, by powers of two. The thread takes the candidates with the highest priority first, and the oldest of these. When the code is ready, it atomically replaces the address in the reference that asked for it. Other instances find it when their countdown ends, and new ones begin with it.
+
+A loop may never end, so it does not wait for the next call. Both tiers have the same frame layout, and optimized code can already continue in a loop from what is in the frame, because it writes everything there before other fibers run. The optimizer sets the countdown to zero when it is done. Then the baseline code of the loop calls the stub `EnterLoop`, which jumps to that place in the optimized code.
+
+With `Tier::Synchronous`, the thread that runs the program optimizes the function as soon as the countdown ends. This makes what is compiled and when depend on nothing but the program. It is also what programs with a `max_compile_work` get, because they must not make others work for them.
 
 The program keeps running in baseline code if optimizing fails, for example because a limit for compiling was reached. Constant expressions are functions too.
 
