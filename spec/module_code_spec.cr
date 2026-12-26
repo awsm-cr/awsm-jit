@@ -44,6 +44,13 @@ describe Awsm::JIT::ModuleCode do
     code.compile(1).should eq optimized
   end
 
+  it "optimizes calls in deeply nested loops" do
+    depth = 40
+    info = module_info("(module (func (param i32) #{"(loop " * depth} (call 0 (local.get 0)) #{"(br_if 0 (local.get 0)))" * depth}))")
+    optimized = Awsm::JIT::ModuleCode.new(info).optimize(0)
+    optimized.null?.should be_false
+  end
+
   it "finds where optimized code continues with a loop" do
     info = module_info(%[(module (func (param i32) (loop (br_if 0 (local.get 0))) (loop (br_if 0 (local.get 0)))))])
     code = Awsm::JIT::ModuleCode.new(info)

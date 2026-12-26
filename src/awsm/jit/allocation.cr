@@ -217,7 +217,7 @@ module Awsm::JIT
       # Cost of the calls before each instruction.
       calls = Array(Int64).new(weights.size + 1, 0_i64)
       weights.each_with_index do |weight, i|
-        calls[i + 1] = calls[i] + (constraints[i].clobbers? ? 2 * weight : 0_i64)
+        calls[i + 1] = calls[i] + (constraints[i].clobbers? ? 2_i64 * weight : 0_i64)
       end
       find_segments(blocks, live_in, weights, constraints, calls)
       hints = move_hints
