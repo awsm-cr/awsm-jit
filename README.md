@@ -28,6 +28,7 @@ Add this to your `shard.yml` and run `shards install`:
 dependencies:
   awsm-jit:
     github: awsm-cr/awsm-jit
+    version: ~> 0.1.0
 ```
 
 ## Usage

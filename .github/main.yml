@@ -1,0 +1,72 @@
+# CI uses this in place of the versions in shard.yml, so that shards which change
+# together are tested together before they are released.
+dependencies:
+  awsm-aot:
+    github: awsm-cr/awsm-aot
+    branch: main
+  awsm-asm:
+    github: awsm-cr/awsm-asm
+    branch: main
+  awsm-ast:
+    github: awsm-cr/awsm-ast
+    branch: main
+  awsm-bindgen:
+    github: awsm-cr/awsm-bindgen
+    branch: main
+  awsm-cli:
+    github: awsm-cr/awsm-cli
+    branch: main
+  awsm-component-ast:
+    github: awsm-cr/awsm-component-ast
+    branch: main
+  awsm-component-runtime:
+    github: awsm-cr/awsm-component-runtime
+    branch: main
+  awsm-component-validator:
+    github: awsm-cr/awsm-component-validator
+    branch: main
+  awsm-component-wasm:
+    github: awsm-cr/awsm-component-wasm
+    branch: main
+  awsm-compose:
+    github: awsm-cr/awsm-compose
+    branch: main
+  awsm:
+    github: awsm-cr/awsm
+    branch: main
+  awsm-debug:
+    github: awsm-cr/awsm-debug
+    branch: main
+  awsm-jit:
+    github: awsm-cr/awsm-jit
+    branch: main
+  awsm-oci:
+    github: awsm-cr/awsm-oci
+    branch: main
+  awsm-opt:
+    github: awsm-cr/awsm-opt
+    branch: main
+  awsm-runtime:
+    github: awsm-cr/awsm-runtime
+    branch: main
+  awsm-validator:
+    github: awsm-cr/awsm-validator
+    branch: main
+  awsm-wasi:
+    github: awsm-cr/awsm-wasi
+    branch: main
+  awsm-wasi-http:
+    github: awsm-cr/awsm-wasi-http
+    branch: main
+  awsm-wasm:
+    github: awsm-cr/awsm-wasm
+    branch: main
+  awsm-wast:
+    github: awsm-cr/awsm-wast
+    branch: main
+  awsm-wat:
+    github: awsm-cr/awsm-wat
+    branch: main
+  awsm-wit:
+    github: awsm-cr/awsm-wit
+    branch: main

@@ -14,6 +14,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  SHARDS_OVERRIDE: .github/main.yml
+
 jobs:
   docs:
     uses: awsm-cr/awsm/.github/workflows/docs.yml@main
