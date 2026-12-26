@@ -9,11 +9,12 @@ module Awsm::JIT
   # Version of the generated code and of everything it relies on: the layout of
   # what it accesses, its calling conventions, stubs and helpers. Must increase
   # with every change to them, because code is kept in caches.
-  ABI_VERSION = 9
+  ABI_VERSION = 10
 
   # When functions are optimized.
   enum Tier
-    # When they contain loops or have been called often.
+    # When they have been called often, or were in a loop for long. That continues with
+    # the optimized code.
     Automatic
     # Never.
     Baseline
@@ -73,8 +74,13 @@ module Awsm::JIT
       end
     end
 
-    # Calls after which a function without loops is optimized.
-    OPTIMIZE_AFTER = 1000
+    # Calls and iterations of loops after which a function is optimized.
+    OPTIMIZE_AFTER = 3000
+
+    # :nodoc:
+    # The same for instances that are made from now on. Tests lower it, so that
+    # programs change tiers all the time.
+    class_property optimize_after : Int32 = OPTIMIZE_AFTER
 
     getter info : ModuleInfo
     # Whether every instruction is charged for.
@@ -117,12 +123,11 @@ module Awsm::JIT
       end
     end
 
-    # Compiles a function that is about to run for the first time. Functions
-    # with loops are optimized right away, because they may never return.
+    # Compiles a function that is about to run for the first time.
     def compile(index : Int32) : Void*
       compiled?(index).try { |ready| return ready }
       function = Lowering.lower(@info, index.to_u32, metered?)
-      place(function, index, optimize: @tier.optimized? || (@tier.automatic? && function.has_loop?))
+      place(function, index, optimize: @tier.optimized?)
     end
 
     # Compiles a function that runs often.
@@ -131,6 +136,18 @@ module Awsm::JIT
       ready = @optimized[index].get(:acquire)
       return Pointer(Void).new(ready) unless ready == 0
       place(Lowering.lower(@info, index.to_u32, metered?), index, optimize: true)
+    end
+
+    # Address in the optimized code of a function where its baseline code continues,
+    # which is in the loop that begins with instruction *charge* of the `IR`. Compiles
+    # it if necessary. Returns nil if the baseline code has to go on itself.
+    def enter_loop(index : Int32, charge : UInt32) : Void*?
+      return if @tier.baseline?
+      code = optimize(index).address
+      header = Pointer(UInt64).new(code & ~(Asm::ExecutableRegion::SIZE - 1)).value
+      placed = Pointer(Void).new(header).as(Region).before?(code + 1) || return
+      entry = placed.function.loops.bsearch { |candidate| candidate.position >= charge }
+      Pointer(Void).new(code + entry.offset) if entry && entry.position == charge
     end
 
     # Compiles a constant expression to a function without parameters.

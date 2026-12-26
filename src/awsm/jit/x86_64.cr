@@ -452,10 +452,8 @@ module Awsm::JIT
         end
       end
       return load_quantum if @optimize
-      countdown = @layout.function(@function.index) + offsetof(Abi::Function, @countdown)
-      masm.alu_imm(Alu::Sub, false, Mem.new(INSTANCE, countdown), 1)
       defer do |slow, resume|
-        masm.jcc(Cond::E, slow)
+        count_down(slow)
         index = @function.index
         @deferred << -> do
           masm.bind(slow)
@@ -465,6 +463,16 @@ module Awsm::JIT
           nil
         end
       end
+    end
+
+    private def stub_argument : UInt32
+      T1
+    end
+
+    private def count_down(slow : Asm::Label) : Nil
+      countdown = @layout.function(@function.index) + offsetof(Abi::Function, @countdown)
+      masm.alu_imm(Alu::Sub, false, Mem.new(INSTANCE, countdown), 1)
+      masm.jcc(Cond::E, slow)
     end
 
     # Finds a register that no value and no instruction uses.
@@ -737,7 +745,8 @@ module Awsm::JIT
       call_table(helper.value)
       masm.test(false, RAX, RAX)
       jump_if(Cond::NE, trap_label(TrapCode::Pending))
-      X86_64.enter_memory(masm) if helper.resizes_memory?
+      # Most helpers let other fibers run now and then, and these can grow memory.
+      X86_64.enter_memory(masm)
     end
 
     # :section: Comparisons

@@ -146,7 +146,7 @@ module Awsm::JIT
       # dst = tag `aux`
       TagRef
 
-      # Pays for imm units of work.
+      # Pays for imm units of work. `flag` marks the start of an iteration of a loop.
       Charge
 
       # Whether another function runs, or this one in place of itself.

@@ -13,7 +13,11 @@ The IR is the same for both tiers; they differ in where values live.
 - **Baseline** keeps every value in its stack slot. Compiling is a single pass.
 - **Optimized** runs `Allocation` first, which gives values machine registers.
 
-`Tier::Automatic` optimizes functions with loops when they are first called, since they may never return, and others after 1000 calls. Functions compile when they are first called. Constant expressions are functions too.
+With `Tier::Automatic`, functions compile to baseline code when they are first called. Each has a counter that calls and iterations of its loops decrease, and is optimized after 3000 of them (`ModuleCode::OPTIMIZE_AFTER`). Baseline code takes some 10 µs for each function and optimizing ten times that or more, so programs that end soon spend their time running.
+
+A loop may never end, so it does not wait for the next call. Both tiers have the same frame layout, and optimized code can already continue in a loop from what is in the frame, because it writes everything there before other fibers run. When the counter of baseline code runs out in a loop, the stub `EnterLoop` optimizes the function and jumps to that place.
+
+The program keeps running in baseline code if optimizing fails, for example because a limit for compiling was reached. Constant expressions are functions too.
 
 ## Allocation
 

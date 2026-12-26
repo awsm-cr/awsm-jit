@@ -207,12 +207,8 @@ module Awsm::JIT
         defer_stub(slow, resume, Stub::GrowStack)
       end
       return if @optimize
-      countdown = @layout.function(@function.index) + offsetof(Abi::Function, @countdown)
-      access(2, 1_u32, T1, INSTANCE, countdown.to_i64)
-      masm.subs_imm(false, T1, T1, 1_u64)
-      access(2, 0_u32, T1, INSTANCE, countdown.to_i64)
       defer do |slow, resume|
-        emit_jump_if(Test.new(Cond::EQ.value), slow)
+        count_down(slow)
         index = @function.index
         @deferred << -> do
           masm.bind(slow)
@@ -222,6 +218,18 @@ module Awsm::JIT
           nil
         end
       end
+    end
+
+    private def stub_argument : UInt32
+      T1
+    end
+
+    private def count_down(slow : Asm::Label) : Nil
+      countdown = @layout.function(@function.index) + offsetof(Abi::Function, @countdown)
+      access(2, 1_u32, T1, INSTANCE, countdown.to_i64)
+      masm.subs_imm(false, T1, T1, 1_u64)
+      access(2, 0_u32, T1, INSTANCE, countdown.to_i64)
+      emit_jump_if(Test.new(Cond::EQ.value), slow)
     end
 
     private def defer_stub(slow, resume, stub : Stub) : Nil
@@ -491,7 +499,7 @@ module Awsm::JIT
       masm.ldr(QUANTUM, CONTEXT, offsetof(Abi::Context, @quantum).to_i64)
       masm.cmp_imm(false, 0, 0_u64)
       emit_jump_if(Test.new(Cond::NE.value), trap_label(TrapCode::Pending))
-      return unless helper.resizes_memory?
+      # Most helpers let other fibers run now and then, and these can grow memory.
       masm.ldr(T0, INSTANCE, offsetof(Abi::Instance, @memory0).to_i64)
       masm.ldp(MEMORY, MEMORY_SIZE, T0)
     end

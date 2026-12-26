@@ -101,9 +101,6 @@ describe "Shared everything" do
     expect_raises(Awsm::JIT::CompilationError) do
       Awsm::JIT::Helper.pack_wait(Awsm::AST::WaitQueueInstruction.new(:struct_wait, 0_u32, 0x100_0000_u32))
     end
-    # Other threads may enlarge a memory in the meantime.
-    Awsm::JIT::Helper::QueueWait.resizes_memory?.should be_true
-    Awsm::JIT::Helper::QueueNotify.resizes_memory?.should be_false
   end
 
   it "keeps the numbers of helpers and stubs that other code uses" do

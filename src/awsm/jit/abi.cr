@@ -27,7 +27,7 @@ module Awsm::JIT
       # The Crystal object behind a host function.
       host : Void*
       index : UInt32
-      # Calls left until optimized compilation.
+      # Calls and iterations of loops left until optimized compilation.
       countdown : Int32
     end
 
@@ -175,7 +175,7 @@ module Awsm::JIT
     # Accesses to vectors in globals that several threads use. The numbers of these
     # follow those of the stubs, which keeps generated code the same that needs
     # neither.
-    VectorGet = 38
+    VectorGet = 39
     VectorSet
     # Makes room for the thread-local global that is the immediate.
     ThreadLocalNew
@@ -186,10 +186,12 @@ module Awsm::JIT
     QueueNotify
     # Tells where an access out of bounds was: called by `Stub::Fault`.
     Fault
+    # Finds the optimized code of a loop: called by `Stub::EnterLoop`.
+    EnterLoop
 
     # Size of `Abi::Context#table`.
     def self.table_size : Int32
-      Fault.value + 1
+      EnterLoop.value + 1
     end
 
     # The immediate of `QueueWait`.
@@ -201,11 +203,6 @@ module Awsm::JIT
     # The opcode, the index and the index of the field in *immediate*.
     def self.unpack_wait(immediate : UInt64) : {AST::WaitQueueOpcode, UInt32, UInt32}
       {AST::WaitQueueOpcode.new((immediate >> 56).to_u32), immediate.to_u32!, (immediate >> 32).to_u32! & 0xFF_FFFF}
-    end
-
-    # Whether linear memory may have a different size afterwards.
-    def resizes_memory? : Bool
-      memory_grow? || memory_wait? || queue_wait?
     end
   end
 
@@ -222,6 +219,8 @@ module Awsm::JIT
     Yield
     GrowStack
     Optimize
+    # Called by baseline code in a loop with many iterations.
+    EnterLoop
     # Raises a trap or the pending exception.
     Raise
     # Enters native code from the host.

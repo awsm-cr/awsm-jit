@@ -36,10 +36,30 @@ describe Awsm::JIT::ModuleCode do
     code.compile(1).should eq optimized
   end
 
-  it "optimizes functions with loops right away" do
-    info = module_info(%[(module (func (loop (br 0))))])
+  it "finds where optimized code continues with a loop" do
+    info = module_info(%[(module (func (param i32) (loop (br_if 0 (local.get 0))) (loop (br_if 0 (local.get 0)))))])
     code = Awsm::JIT::ModuleCode.new(info)
-    code.optimize(0).should eq code.compile(0)
+    baseline = code.compile(0)
+    charges = [] of UInt32
+    Awsm::JIT::Lowering.lower(info, 0_u32, false).insts.each_with_index do |inst, index|
+      charges << index.to_u32 if inst.op.charge? && inst.flag
+    end
+    charges.size.should eq 2
+    entries = charges.map { |charge| code.enter_loop(0, charge).not_nil! }
+    optimized = code.optimize(0)
+    optimized.should_not eq baseline
+    entries.uniq.size.should eq 2
+    entries.each do |entry|
+      location = Awsm::JIT::ModuleCode.find(entry.address).not_nil!
+      location.function.index.should eq 0
+      (entry - optimized).should be > 0
+    end
+    code.enter_loop(0, charges[0] + 1).should be_nil
+  end
+
+  it "stays in baseline code if nothing else is wanted" do
+    info = module_info(%[(module (func (loop (br 0))))])
+    Awsm::JIT::ModuleCode.new(info, tier: Awsm::JIT::Tier::Baseline).enter_loop(0, 0_u32).should be_nil
   end
 
   it "never optimizes in the baseline tier" do

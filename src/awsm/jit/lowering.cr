@@ -200,11 +200,11 @@ module Awsm::JIT
     end
 
     # Starts code that is paid for separately from what precedes it.
-    private def start_charge(cost : UInt64 = 0_u64) : Nil
+    private def start_charge(cost : UInt64 = 0_u64, loop : Bool = false) : Nil
       finish_charge if @metered && @cost > 0
       @charge = @function.insts.size
       @cost = cost
-      emit(IR::Op::Charge, imm: cost)
+      emit(IR::Op::Charge, imm: cost, flag: loop)
     end
 
     # An instruction can stand for much work, such as a call with a thousand
@@ -608,7 +608,7 @@ module Awsm::JIT
       @blocks << block
       @function.has_loop = true
       place_label(block.label.not_nil!)
-      start_charge(1_u64)
+      start_charge(1_u64, loop: true)
       charge = @charge
       lower_body(inst.body)
       pay_for_size(charge) unless @metered

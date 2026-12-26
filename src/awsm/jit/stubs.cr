@@ -121,12 +121,14 @@ module Awsm::JIT
         leave_stub
         ret
 
+        # Other fibers may run while this compiles, and change the size of memories.
         bind_stub LazyEntry
         enter_stub
         masm.mov(true, 1, INSTANCE)
         masm.mov(true, 2, T1)
         call_helper(Helper::Compile)
         masm.cbz(true, 0, raise_pending)
+        load_memory
         masm.mov(true, T1, 0)
         leave_stub
         jump(T1)
@@ -155,7 +157,23 @@ module Awsm::JIT
         masm.mov(true, 1, INSTANCE)
         masm.mov(true, 2, T1)
         call_helper(Helper::Optimize)
+        load_memory
         leave_stub
+        ret
+
+        # Continues in place of the caller unless there is no code for that.
+        bind_stub EnterLoop
+        enter_stub
+        masm.mov(true, 1, INSTANCE)
+        masm.mov(true, 2, T1)
+        call_helper(Helper::EnterLoop)
+        load_memory
+        masm.mov(true, T1, 0)
+        leave_stub
+        stay = masm.label
+        masm.cbz(true, T1, stay)
+        jump(T1)
+        masm.bind(stay)
         ret
 
         masm.bind(raise_pending)
@@ -386,8 +404,10 @@ module Awsm::JIT
         call_helper(Helper::Compile)
         masm.test(true, RAX, RAX)
         masm.jcc(Cond::E, raise_pending)
+        masm.mov(true, T1, RAX)
+        enter_memory
         leave_stub
-        jump(RAX)
+        jump(T1)
 
         bind_stub Yield
         enter_stub
@@ -413,7 +433,26 @@ module Awsm::JIT
         masm.mov(true, RSI, INSTANCE)
         masm.mov(true, RDX, T1)
         call_helper(Helper::Optimize)
+        enter_memory
         leave_stub
+        ret
+
+        # Continues in place of the caller unless there is no code for that.
+        bind_stub EnterLoop
+        enter_stub
+        masm.mov(true, RSI, INSTANCE)
+        masm.mov(true, RDX, T1)
+        call_helper(Helper::EnterLoop)
+        masm.mov(true, T1, RAX)
+        enter_memory
+        leave_stub
+        stay = masm.label
+        masm.test(true, T1, T1)
+        masm.jcc(Cond::E, stay)
+        # The return address goes unused.
+        masm.lea(true, RSP, Mem.new(RSP, 8))
+        jump(T1)
+        masm.bind(stay)
         ret
 
         masm.bind(raise_pending)

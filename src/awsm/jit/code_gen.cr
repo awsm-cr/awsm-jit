@@ -45,8 +45,12 @@ module Awsm::JIT
     # Which of the registers that `Stub::Fault` saves has the quantum, counted from
     # one, or zero if none does.
     getter quantum : UInt32
+    # Where optimized code can take over from baseline code in the middle of a loop:
+    # the address, and the number of the loop's `IR::Op::Charge` among the
+    # instructions. Sorted by that number.
+    getter loops : Array(Site)
 
-    def initialize(@index, @code, @sites, @handlers, @accesses = [] of Site, @quantum = 0_u32)
+    def initialize(@index, @code, @sites, @handlers, @accesses = [] of Site, @quantum = 0_u32, @loops = [] of Site)
     end
   end
 
@@ -63,7 +67,8 @@ module Awsm::JIT
     record Test, cond : UInt32, unordered : Int32 = 0
 
     # Generates code for *function*. With *optimize*, values are kept in
-    # registers; otherwise the code counts its calls and asks to be optimized.
+    # registers; otherwise the code counts its calls and the iterations of its loops, and
+    # asks to be optimized.
     def self.generate(architecture : Architecture, mod : ModuleInfo, function : IR::Function, optimize : Bool) : CompiledFunction
       case architecture
       in .a_arch64?
@@ -112,6 +117,7 @@ module Awsm::JIT
       @checked = {} of Int32 => Checked
       @sites = [] of CompiledFunction::Site
       @accesses = [] of CompiledFunction::Site
+      @loops = [] of CompiledFunction::Site
       @deferred = [] of ->
       @traps = {} of {UInt32, UInt32} => Asm::Label
       @constants = {} of {UInt64, UInt64} => Asm::Label
@@ -222,7 +228,12 @@ module Awsm::JIT
 
     # Pays for work, going to *slow* when the quantum is used up.
     private abstract def charge(cost : UInt64, slow : Asm::Label) : Nil
+    # Counts a call or an iteration of baseline code, going to *slow* when there were
+    # enough to optimize the function.
+    private abstract def count_down(slow : Asm::Label) : Nil
     private abstract def call_stub(stub : Stub) : Nil
+    # The register with the argument of a stub.
+    private abstract def stub_argument : UInt32
 
     # Surround what looks at the quantum in the context, on architectures that only
     # sometimes have it in a register.
@@ -265,7 +276,7 @@ module Awsm::JIT
       handlers = @function.handlers.map do |handler|
         CompiledFunction::Handler.new(handler.from, handler.to, masm.offset_of(@labels[handler.label]).to_u32)
       end
-      CompiledFunction.new(@function.index, code, @sites, handlers, @accesses, saved_quantum)
+      CompiledFunction.new(@function.index, code, @sites, handlers, @accesses, saved_quantum, @loops)
     end
 
     # Label of data after the code that holds both numbers.
@@ -730,6 +741,7 @@ module Awsm::JIT
 
     private def translate_charge(inst : IR::Inst) : Nil
       return if inst.imm == 0
+      index = @index
       live = [] of Int32
       each_live { |register| live << register }
       defer do |slow, resume|
@@ -741,8 +753,27 @@ module Awsm::JIT
           store_quantum
           call_stub(Stub::Yield)
           record_site(inst.position)
+          # All values are in their slots here, where baseline code always has them.
+          @loops << CompiledFunction::Site.new(masm.offset.to_u32, index.to_u32) if inst.flag && @optimize
           load_quantum
           live.each { |r| load_slot(@registers[r].reg_class, @locations[r].to_u32, slot_of(r)) }
+          emit_jump(resume)
+          nil
+        end
+      end
+      count_iteration(index) if inst.flag && !@optimize
+    end
+
+    # Goes on with optimized code if there were enough iterations. The number of the
+    # function and that of the instruction say where.
+    private def count_iteration(index : Int32) : Nil
+      function = @function.index
+      defer do |slow, resume|
+        count_down(slow)
+        @deferred << -> do
+          masm.bind(slow)
+          masm.mov_imm(stub_argument, function.to_u64 | index.to_u64 << 32)
+          call_stub(Stub::EnterLoop)
           emit_jump(resume)
           nil
         end
