@@ -160,6 +160,16 @@ module Awsm::JIT
       place(Lowering.lower(@info, index.to_u32, metered?), index, optimize: true)
     end
 
+    # Compiles all functions, and optimizes them unless the tier is `Baseline`. Those that
+    # are too large for that are left for when they are called.
+    def compile_all : Nil
+      (@info.import_count...@info.functions.size).each do |index|
+        optimize(index)
+      rescue CompilationError
+        give_up(index)
+      end
+    end
+
     # :nodoc:
     # Has a function optimized on another thread, which then changes *function*, a
     # reference to it. The more often this is called, the sooner. Returns false if the

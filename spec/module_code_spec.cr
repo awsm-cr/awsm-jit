@@ -137,6 +137,15 @@ describe Awsm::JIT::ModuleCode do
     code.optimize(1).should eq code.compile(1)
   end
 
+  it "compiles everything in advance" do
+    code = code(:automatic)
+    code.compile_all
+    {1, 2}.each { |index| code.optimize(index).should eq code.entry(index) }
+    baseline = code(:baseline)
+    baseline.compile_all
+    baseline.compiled?(2).should_not be_nil
+  end
+
   it "uses functions that were compiled before" do
     info = module_info(SOURCE)
     functions = {1, 2}.map { |index| generate(Awsm::JIT::Architecture.host, info, index) }.to_a
