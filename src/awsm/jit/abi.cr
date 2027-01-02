@@ -123,6 +123,7 @@ module Awsm::JIT
       Atomic::Ops.store(address.as(UInt64*), code.address, :release, true)
     end
 
+    # Atomically updates the optimization countdown of *function* to *value*.
     def self.set_countdown(function : Abi::Function*, value : Int32) : Nil
       address = function.as(UInt8*) + offsetof(Abi::Function, @countdown)
       Atomic::Ops.store(address.as(Int32*), value, :monotonic, true)
@@ -281,18 +282,33 @@ module Awsm::JIT
   #
   # Arrays hold pointers, so imported and own entities look alike, except that
   # own functions are stored in place and imported ones are pointers.
+  #
+  # ```
+  # layout = Awsm::JIT::InstanceLayout.new(info)
+  # instance_bytes = layout.size
+  # func_offset = layout.function(info.import_count)
+  # ```
   struct InstanceLayout
+    # Byte offset of the `Abi::Memory*` pointer array.
     getter memories : Int32
+    # Byte offset of the `Abi::Table*` pointer array.
     getter tables : Int32
+    # Byte offset of the `Abi::Global*` pointer array.
     getter globals : Int32
+    # Byte offset of the tag pointer array.
     getter tags : Int32
+    # Byte offset of the `Abi::TypeInfo*` pointer array.
     getter types : Int32
+    # Byte offset of the imported `Abi::Function*` pointer array.
     getter imported_functions : Int32
+    # Byte offset of the inline `Abi::Function` array for module-defined functions.
     getter functions : Int32
+    # Number of imported functions.
     getter import_count : Int32
-    # Total size in bytes.
+    # Total size of the instance allocation in bytes.
     getter size : Int32
 
+    # Computes the instance memory layout for *mod*.
     def initialize(mod : ModuleInfo)
       @import_count = mod.import_count
       @memories = sizeof(Abi::Instance)
@@ -337,6 +353,7 @@ module Awsm::JIT
     B64
     B128
 
+    # Returns the `Storage` representation for WebAssembly storage *type*.
     def self.of(type : Types::StorageType) : Storage
       case type
       in Types::PackedType then type.i8? ? I8 : I16
@@ -363,12 +380,21 @@ module Awsm::JIT
   end
 
   # Offsets of the fields of a struct type.
+  #
+  # ```
+  # layout = Awsm::JIT::StructLayout.new(struct_type)
+  # total_bytes = layout.size
+  # first_field_offset = layout.offsets[0]
+  # ```
   struct StructLayout
+    # Byte offset of each field from the start of the `Abi::ObjectHeader`.
     getter offsets : Array(Int32)
+    # Total size of the struct allocation in bytes, rounded up to 8-byte alignment.
     getter size : Int32
     # Whether any field is a reference.
     getter? references : Bool
 
+    # Computes field offsets and total size for *type*.
     def initialize(type : Types::StructType)
       @references = type.fields.any? { |field| field.storage_type.as?(Types::ValueType).try(&.ref_type) != nil }
       offset = sizeof(Abi::ObjectHeader)

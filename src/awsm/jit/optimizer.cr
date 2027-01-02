@@ -30,6 +30,7 @@ module Awsm::JIT
       @@waiting.signal
     end
 
+    # Starts the isolated background optimizer thread if multithreading is available.
     private def self.start : Nil
       {% if AVAILABLE %}
         Fiber::ExecutionContext::Isolated.new("awsm-optimizer") { loop { work(take) } }

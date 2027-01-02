@@ -9,9 +9,14 @@ module Awsm::JIT
   # frame, and entries that are constants or unmodified locals are not even
   # computed until something needs them in a register. Code that cannot be
   # reached is dropped.
+  #
+  # ```
+  # ir = Awsm::JIT::Lowering.lower(info, 0_u32, metered: false)
+  # ```
   class Lowering
     # Value on the operand stack.
     private struct Operand
+      # Representation of an operand stack entry.
       enum Kind : UInt8
         # Held in a register of its own.
         Temporary
@@ -20,14 +25,20 @@ module Awsm::JIT
         Constant
       end
 
+      # Representation kind of this stack entry.
       getter kind : Kind
+      # Register class of the value.
       getter reg_class : IR::RegClass
       # Position in the frame, whatever the kind.
       getter slot : Int32
+      # Backing virtual register for `Temporary` or `Local`, or `IR::NONE`.
       getter register : Int32
+      # Low 64 bits of a `Constant` value.
       getter low : UInt64
+      # High 64 bits of a `Constant` vector value.
       getter high : UInt64
 
+      # Creates an operand stack entry with *kind*, *reg_class*, and frame *slot*.
       def initialize(@kind, @reg_class, @slot, @register = IR::NONE, @low = 0_u64, @high = 0_u64)
       end
 
@@ -46,12 +57,15 @@ module Awsm::JIT
       getter height : Int32
       # Frame slot of the first parameter.
       getter base : Int32
+      # Whether any branch targets this block.
       property? branched = false
 
+      # Creates a control-flow block frame.
       def initialize(@label, @types, @targets, @height, @base)
       end
     end
 
+    # Maps commutable integer binary/comparison opcodes to their operand-swapped counterpart.
     private COMMUTED = {
       AST::Opcode::I32Add => AST::Opcode::I32Add, AST::Opcode::I64Add => AST::Opcode::I64Add,
       AST::Opcode::I32Mul => AST::Opcode::I32Mul, AST::Opcode::I64Mul => AST::Opcode::I64Mul,
@@ -109,6 +123,7 @@ module Awsm::JIT
     # Work that every function takes, however small it is.
     private WORK = 20
 
+    # Initializes lowering state for function *index* in *mod*.
     protected def initialize(@mod : ModuleInfo, index : UInt32, @metered : Bool)
       @types = @mod.types
       @work = Work.current?
@@ -129,6 +144,7 @@ module Awsm::JIT
       @cost = 0_u64
     end
 
+    # Lowers *body* with declared *locals* and signature *type* into an `IR::Function`.
     protected def lower(body : AST::Expression, locals : Array(Types::ValueType), type : Types::FuncType) : IR::Function
       type.params.each { |param| declare_local(param) }
       @function.param_count = @function.registers.size
@@ -158,6 +174,7 @@ module Awsm::JIT
       @function.insts[index] = @function.insts[index].copy_with(imm: cost.to_u64)
     end
 
+    # Allocates a parameter or local register and reserves its frame slots for *type*.
     private def declare_local(type : Types::ValueType) : Nil
       @function.registers << IR::Register.new(IR::RegClass.of(type), @top)
       reserve(Layout.slots(type))
@@ -165,25 +182,30 @@ module Awsm::JIT
 
     # :section: Emitting
 
+    # Appends an `IR::Inst` with *op* and *fields* at the current Wasm position.
     private def emit(op : IR::Op, **fields) : Nil
       too_large if @function.insts.size >= MAX_SIZE
       spend(1)
       @function.insts << IR::Inst.new(op, **fields, position: @position)
     end
 
+    # Charges *amount* units to the active `Work` budget, if any.
     private def spend(amount : Int32) : Nil
       @work.try(&.spend(amount))
     end
 
+    # Advances `@top` by *slots* and grows `@function.frame_size` if needed.
     private def reserve(slots : Int32) : Nil
       @top += slots
       @function.frame_size = @top if @top > @function.frame_size
     end
 
+    # Raises `CompilationError` when a function exceeds `MAX_SIZE`.
     private def too_large : NoReturn
       raise CompilationError.new("Function is too large to compile")
     end
 
+    # Allocates a new virtual register of *reg_class* homed at frame *slot*.
     private def new_register(reg_class : IR::RegClass, slot : Int32) : Int32
       too_large if @function.registers.size >= MAX_SIZE
       spend(1)
@@ -191,10 +213,12 @@ module Awsm::JIT
       @function.registers.size - 1
     end
 
+    # Allocates and returns a fresh label index.
     private def new_label : Int32
       @function.label_count.tap { @function.label_count += 1 }
     end
 
+    # Emits `IR::Op::Label` binding *label* at the current position.
     private def place_label(label : Int32) : Nil
       emit(IR::Op::Label, aux: label)
     end
@@ -222,16 +246,19 @@ module Awsm::JIT
 
     # :section: Operand stack
 
+    # Allocates a fresh register of *reg_class*, pushes it onto `@stack`, and returns it.
     private def push(reg_class : IR::RegClass) : Int32
       register = new_register(reg_class, @top)
       push_register(register)
       register
     end
 
+    # Allocates and pushes a fresh register for WebAssembly value *type*.
     private def push(type : Types::ValueType) : Int32
       push(IR::RegClass.of(type))
     end
 
+    # Allocates and pushes a fresh `IR::RegClass::Int` register.
     private def push_int : Int32
       push(IR::RegClass::Int)
     end
@@ -243,17 +270,20 @@ module Awsm::JIT
       reserve(reg_class.vector? ? 2 : 1)
     end
 
+    # Pushes a deferred constant operand (*low*, *high*) of *reg_class*.
     private def push_constant(reg_class : IR::RegClass, low : UInt64, high : UInt64 = 0_u64) : Nil
       @stack << Operand.new(Operand::Kind::Constant, reg_class, @top, low: low, high: high)
       reserve(reg_class.vector? ? 2 : 1)
     end
 
+    # Pushes a deferred reference to local variable *index*.
     private def push_local(index : Int32) : Nil
       reg_class = @function.registers[index].reg_class
       @stack << Operand.new(Operand::Kind::Local, reg_class, @top, index)
       reserve(reg_class.vector? ? 2 : 1)
     end
 
+    # Pops the top operand from `@stack` and rewinds `@top` to its frame slot.
     private def pop : Operand
       operand = @stack.pop
       @detached = @stack.size if @detached > @stack.size
@@ -269,10 +299,12 @@ module Awsm::JIT
       register
     end
 
+    # Pops the top operand and returns a virtual register holding its value.
     private def pop_register : Int32
       use(pop)
     end
 
+    # Emits a move or constant load copying *operand* into *register*.
     private def copy(register : Int32, operand : Operand) : Nil
       if !operand.constant?
         emit(IR::Op::Move, dst: register, a: operand.register) unless operand.register == register
@@ -316,6 +348,7 @@ module Awsm::JIT
       @top
     end
 
+    # Emits `IR::Op::Spill` writing *operand* into frame *slot*.
     private def spill(operand : Operand, slot : Int32 = operand.slot) : Nil
       if !operand.constant?
         emit(IR::Op::Spill, a: operand.register, aux: slot)
@@ -339,6 +372,7 @@ module Awsm::JIT
       end
     end
 
+    # Reloads call or helper return values of *types* from the current frame slots onto `@stack`.
     private def push_results(types : Enumerable(Types::ValueType)) : Nil
       types.each do |type|
         slot = @top
@@ -356,12 +390,14 @@ module Awsm::JIT
       push_results(results)
     end
 
+    # Packs two 32-bit immediates *low* and *high* into a single 64-bit immediate.
     private def pack(low : UInt32, high : UInt32) : UInt64
       low.to_u64 | high.to_u64 << 32
     end
 
     # :section: Control flow
 
+    # Lowers every instruction in *body*, skipping unreachable tails while tracking positions.
     private def lower_body(body : AST::Expression) : Nil
       body.each_with_index do |inst, i|
         unless @reachable
@@ -389,6 +425,7 @@ module Awsm::JIT
       end
     end
 
+    # Resolves *type* into its parameter and result value-type lists.
     private def signature(type : AST::BlockType) : {Indexable(Types::ValueType), Indexable(Types::ValueType)}
       none = [] of Types::ValueType
       case type.kind
@@ -424,6 +461,7 @@ module Awsm::JIT
       merge(block)
     end
 
+    # Moves a single fallthrough result of *block* into *target*, redirecting when possible.
     private def move_result(target : Int32, block : Block) : Nil
       block.targets.size == 1 ? move_into(target, pop) : copy(target, pop)
     end
@@ -443,11 +481,13 @@ module Awsm::JIT
       @top = block.base
     end
 
+    # Truncates `@stack` to *size* entries and clamps `@detached`.
     private def truncate_stack(size : Int32) : Nil
       @stack.truncate(0, size)
       @detached = size if @detached > size
     end
 
+    # Returns the enclosing `Block` at relative branch depth *label*.
     private def block_at(label : UInt32) : Block
       @blocks[@blocks.size - 1 - label]
     end
@@ -482,11 +522,13 @@ module Awsm::JIT
       stop
     end
 
+    # Marks *block* as branched-to and emits `IR::Op::Jump` to *label*.
     private def jump(block : Block, label : Int32) : Nil
       block.branched = true
       emit(IR::Op::Jump, aux: label)
     end
 
+    # Spills function return values to slot 0 and emits `IR::Op::Return`.
     private def emit_return : Nil
       types = @blocks.first.types
       spend(types.size // 4)
@@ -499,12 +541,14 @@ module Awsm::JIT
       @detached = detached
     end
 
+    # Marks subsequent instructions in the current block as unreachable.
     private def stop : Nil
       @reachable = false
     end
 
     # A comparison that decides a branch: taken when it holds, unless inverted.
     private record Condition, code : UInt32, a : Int32, b : Int32, imm : UInt64, inverted : Bool do
+      # Returns a copy of this condition with `inverted` toggled.
       def invert : Condition
         copy_with(inverted: !inverted)
       end
@@ -524,6 +568,7 @@ module Awsm::JIT
       Condition.new(EQZ, register, IR::NONE, 0_u64, inverted)
     end
 
+    # Numeric opcode for `i32.eqz`.
     private EQZ = AST::Opcode::I32Eqz.value.to_u32
 
     # Removes and returns the last instruction if it is a comparison that only
@@ -534,6 +579,7 @@ module Awsm::JIT
       @function.insts.pop if Numeric.comparison?(last.code)
     end
 
+    # Emits `IR::Op::BranchCompare` jumping to *label* when *condition* holds.
     private def branch_when(condition : Condition, label : Int32) : Nil
       emit(IR::Op::BranchCompare, code: condition.code, a: condition.a, b: condition.b, imm: condition.imm,
         flag: condition.inverted, aux: label)
@@ -579,10 +625,12 @@ module Awsm::JIT
       split_charge
     end
 
+    # Returns a `Condition` that holds when reference *register* is null.
     private def null_condition(register : Int32) : Condition
       Condition.new(AST::Opcode::I64Eqz.value.to_u32, register, IR::NONE, 0_u64, false)
     end
 
+    # Lowers a `block` or `loop` instruction.
     private def lower(inst : AST::BlockInstruction) : Nil
       params, results = signature(inst.block_type)
       return lower_loop(inst, params) if inst.opcode.loop?
@@ -592,6 +640,7 @@ module Awsm::JIT
       close_block
     end
 
+    # Lowers a `loop` instruction with its entry label and loop `IR::Op::Charge`.
     private def lower_loop(inst : AST::BlockInstruction, params) : Nil
       detach_locals(0)
       height = @stack.size - params.size
@@ -616,6 +665,7 @@ module Awsm::JIT
       @blocks.pop
     end
 
+    # Lowers an `if`/`else` instruction.
     private def lower(inst : AST::IfInstruction) : Nil
       params, results = signature(inst.block_type)
       condition = pop_condition
@@ -644,6 +694,7 @@ module Awsm::JIT
       close_block
     end
 
+    # Lowers `br`, `br_if`, `br_on_null`, and `br_on_non_null`.
     private def lower(inst : AST::BrInstruction) : Nil
       block = block_at(inst.label_idx)
       case inst.opcode
@@ -674,6 +725,7 @@ module Awsm::JIT
       reserve(operand.reg_class.vector? ? 2 : 1)
     end
 
+    # Lowers `br_table` into `IR::Op::BranchTable` and any needed value-copying trampolines.
     private def lower(inst : AST::BrTableInstruction) : Nil
       index = pop_register
       spend(inst.labels.size)
@@ -698,6 +750,7 @@ module Awsm::JIT
       stop
     end
 
+    # Lowers a `try_table` instruction and registers its exception handler range.
     private def lower(inst : AST::TryTableInstruction) : Nil
       params, results = signature(inst.block_type)
       position = @position
@@ -717,6 +770,7 @@ module Awsm::JIT
       merge(block) unless block.label.nil?
     end
 
+    # Emits the exception-dispatch chain at *landing* for *catches*, rethrowing unmatched exceptions.
     private def lower_catches(catches : Array(AST::CatchClause), landing : Int32) : Nil
       exception = push_int
       emit(IR::Op::Catch, dst: exception, aux: landing)
@@ -760,6 +814,7 @@ module Awsm::JIT
 
     # :section: Calls
 
+    # Lowers a direct `call` instruction.
     private def lower(inst : AST::CallInstruction) : Nil
       type = @mod.function_type(inst.func_idx)
       base = spill_operands(type.params.size)
@@ -767,6 +822,7 @@ module Awsm::JIT
       push_results(type.results)
     end
 
+    # Lowers a `call_indirect` instruction.
     private def lower(inst : AST::CallIndirectInstruction) : Nil
       type = @mod.func_type(inst.type_idx)
       index = pop_register
@@ -775,6 +831,7 @@ module Awsm::JIT
       push_results(type.results)
     end
 
+    # Lowers a `call_ref` instruction.
     private def lower(inst : AST::CallRefInstruction) : Nil
       type = @mod.func_type(inst.type_idx)
       function = pop_register
@@ -783,12 +840,14 @@ module Awsm::JIT
       push_results(type.results)
     end
 
+    # Lowers a direct tail call (`return_call`).
     private def lower(inst : AST::ReturnCallInstruction) : Nil
       spill_to_frame_start(@mod.function_type(inst.func_idx).params)
       emit(IR::Op::Call, aux: inst.func_idx.to_i32, flag: true)
       stop
     end
 
+    # Lowers an indirect tail call (`return_call_indirect`).
     private def lower(inst : AST::ReturnCallIndirectInstruction) : Nil
       params = @mod.func_type(inst.type_idx).params
       index = pop_callee(params)
@@ -797,6 +856,7 @@ module Awsm::JIT
       stop
     end
 
+    # Lowers a function-reference tail call (`return_call_ref`).
     private def lower(inst : AST::ReturnCallRefInstruction) : Nil
       params = @mod.func_type(inst.type_idx).params
       function = pop_callee(params)
@@ -818,6 +878,7 @@ module Awsm::JIT
 
     # :section: Variables and constants
 
+    # Lowers `local.get`, `local.set`, `local.tee`, `global.get`, and `global.set`.
     private def lower(inst : AST::VarInstruction) : Nil
       index = inst.index.to_i32
       case inst.opcode
@@ -841,21 +902,25 @@ module Awsm::JIT
       end
     end
 
+    # Returns whether global *index* is thread-local.
     private def thread_local?(index : Int32) : Bool
       @mod.globals[index].thread_local?
     end
 
+    # Lowers `global.get` on thread-local global *index*.
     private def get_thread_local(index : Int32) : Nil
       cell = thread_local(index)
       type = @mod.globals[index].value_type
       emit(IR::Op::FieldGet, a: cell, dst: push(type), code: slot_storage(type).value)
     end
 
+    # Lowers `global.set` on thread-local global *index*.
     private def set_thread_local(index : Int32) : Nil
       cell = thread_local(index)
       emit(IR::Op::FieldSet, a: cell, b: pop_register, code: slot_storage(@mod.globals[index].value_type).value)
     end
 
+    # Returns `Storage::B128` for `v128` values and `Storage::B64` for all other value types.
     private def slot_storage(type : Types::ValueType) : Storage
       type.v128? ? Storage::B128 : Storage::B64
     end
@@ -881,6 +946,7 @@ module Awsm::JIT
       type.shared? && type.mutable && type.value_type.v128?
     end
 
+    # Assigns *operand* to local *index*, detaching any stack mirrors of that local first.
     private def set_local(index : Int32, operand : Operand) : Nil
       return if operand.local? && operand.register == index
       # Entries below the innermost block were detached when it was entered.
@@ -895,34 +961,42 @@ module Awsm::JIT
       end
     end
 
+    # Lowers `i32.const` by pushing a zero-extended constant operand.
     private def lower(inst : AST::I32ConstInstruction) : Nil
       push_constant(IR::RegClass::Int, inst.value.to_u32!.to_u64)
     end
 
+    # Lowers `i64.const` by pushing a 64-bit constant operand.
     private def lower(inst : AST::I64ConstInstruction) : Nil
       push_constant(IR::RegClass::Int, inst.value.to_u64!)
     end
 
+    # Lowers `f32.const` by pushing its IEEE 754 bit pattern.
     private def lower(inst : AST::F32ConstInstruction) : Nil
       push_constant(IR::RegClass::Float, inst.value.unsafe_as(UInt32).to_u64)
     end
 
+    # Lowers `f64.const` by pushing its IEEE 754 bit pattern.
     private def lower(inst : AST::F64ConstInstruction) : Nil
       push_constant(IR::RegClass::Float, inst.value.unsafe_as(UInt64))
     end
 
+    # Lowers `ref.null` by pushing a zero reference constant.
     private def lower(inst : AST::RefNullInstruction) : Nil
       push_constant(IR::RegClass::Int, 0_u64)
     end
 
+    # Lowers `ref.func` into `IR::Op::FunctionRef`.
     private def lower(inst : AST::RefFuncInstruction) : Nil
       emit(IR::Op::FunctionRef, dst: push_int, aux: inst.func_idx.to_i32)
     end
 
+    # Lowers typed `select`.
     private def lower(inst : AST::SelectTypedInstruction) : Nil
       lower_select
     end
 
+    # Lowers `select` into `IR::Op::Select`, folding a preceding comparison if present.
     private def lower_select : Nil
       condition = pop_condition
       b = pop
@@ -933,6 +1007,7 @@ module Awsm::JIT
         imm: condition.imm, flag: condition.inverted, dst: push(a.reg_class))
     end
 
+    # Lowers simple instructions (control, reference predicates, and numeric operations).
     private def lower(inst : AST::SimpleInstruction) : Nil
       case opcode = inst.opcode
       when .nop?         then nil
@@ -960,16 +1035,19 @@ module Awsm::JIT
       end
     end
 
+    # Emits `IR::Op::Trap` with *code* and marks following code unreachable.
     private def trap(code : TrapCode) : Nil
       emit(IR::Op::Trap, code: code.value)
       stop
     end
 
+    # Emits `IR::Op::Numeric` for *opcode* pushing its result onto `@stack`.
     private def emit_numeric(opcode : AST::Opcode, a : Int32, b : Int32, imm : UInt64 = 0_u64) : Nil
       dst = push(Numeric.result_class(opcode))
       emit(IR::Op::Numeric, dst: dst, a: a, b: b, imm: imm, code: opcode.value.to_u32)
     end
 
+    # Lowers a binary numeric *opcode*, commuting constants to the right and strength-reducing constant divisions.
     private def lower_binary(opcode : AST::Opcode) : Nil
       b = pop
       a = pop
@@ -986,6 +1064,7 @@ module Awsm::JIT
 
     # :section: Memories and tables
 
+    # Lowers scalar linear-memory loads and stores.
     private def lower(inst : AST::MemoryInstruction) : Nil
       memory = inst.memarg.mem_idx.to_i32
       wide = @mod.memories[memory].memory64?
@@ -999,10 +1078,12 @@ module Awsm::JIT
       end
     end
 
+    # Lowers `atomic.fence` into `IR::Op::Fence`.
     private def lower(inst : AST::AtomicFenceInstruction) : Nil
       emit(IR::Op::Fence)
     end
 
+    # Lowers `atomic.pause` into `IR::Op::Pause`.
     private def lower(inst : AST::AtomicPauseInstruction) : Nil
       emit(IR::Op::Pause)
     end
@@ -1035,6 +1116,7 @@ module Awsm::JIT
       access_cell(opcode, storage, address, operand, replacement)
     end
 
+    # Emits `IR::Op::CellLoad`, `CellStore`, or `CellModify` on resolved native *address*.
     private def access_cell(opcode : AST::AtomicObjectOpcode, storage : Storage, address : Int32, operand : Int32, replacement : Int32) : Nil
       case opcode.operation
       when .load?
@@ -1046,10 +1128,12 @@ module Awsm::JIT
       end
     end
 
+    # Lowers a `publish` barrier instruction into `IR::Op::Publish`.
     private def lower(inst : AST::PublishInstruction) : Nil
       emit(IR::Op::Publish, flag: true)
     end
 
+    # Lowers wait-queue creation, notification, and wait instructions.
     private def lower(inst : AST::WaitQueueInstruction) : Nil
       case opcode = inst.wait_opcode
       in .waitqueue_new?
@@ -1063,6 +1147,7 @@ module Awsm::JIT
       end
     end
 
+    # Emits a `Helper::QueueWait` call taking *operands* stack arguments.
     private def wait(inst : AST::WaitQueueInstruction, operands : Int32) : Nil
       helper(Helper::QueueWait, operands, {Types::ValueType::I32}, Helper.pack_wait(inst))
     end
@@ -1078,6 +1163,7 @@ module Awsm::JIT
       end
     end
 
+    # Lowers atomic linear-memory load, store, RMW, wait, and notify instructions.
     private def lower(inst : AST::AtomicMemInstruction) : Nil
       memory = inst.memarg.mem_idx.to_i32
       offset = inst.memarg.offset
@@ -1104,6 +1190,7 @@ module Awsm::JIT
       end
     end
 
+    # Lowers `memory.size` and `memory.grow`.
     private def lower(inst : AST::MemorySizeGrowInstruction) : Nil
       if inst.opcode.memory_size?
         emit(IR::Op::MemorySize, dst: push_int, aux: inst.mem_idx.to_i32)
@@ -1112,22 +1199,27 @@ module Awsm::JIT
       end
     end
 
+    # Lowers `memory.init` to `Helper::MemoryInit`.
     private def lower(inst : AST::MemoryInitInstruction) : Nil
       helper(Helper::MemoryInit, 3, imm: pack(inst.mem_idx, inst.data_idx))
     end
 
+    # Lowers `data.drop` to `Helper::DataDrop`.
     private def lower(inst : AST::DataDropInstruction) : Nil
       helper(Helper::DataDrop, 0, imm: inst.data_idx.to_u64)
     end
 
+    # Lowers `memory.copy` to `Helper::MemoryCopy`.
     private def lower(inst : AST::MemoryCopyInstruction) : Nil
       helper(Helper::MemoryCopy, 3, imm: pack(inst.dest_mem, inst.src_mem))
     end
 
+    # Lowers `memory.fill` to `Helper::MemoryFill`.
     private def lower(inst : AST::MemoryFillInstruction) : Nil
       helper(Helper::MemoryFill, 3, imm: inst.mem_idx.to_u64)
     end
 
+    # Lowers `table.get` and `table.set`.
     private def lower(inst : AST::TableInstruction) : Nil
       table = inst.table_idx.to_i32
       if inst.opcode.table_set?
@@ -1139,30 +1231,37 @@ module Awsm::JIT
       end
     end
 
+    # Lowers `table.init` to `Helper::TableInit`.
     private def lower(inst : AST::TableInitInstruction) : Nil
       helper(Helper::TableInit, 3, imm: pack(inst.table_idx, inst.elem_idx))
     end
 
+    # Lowers `elem.drop` to `Helper::ElemDrop`.
     private def lower(inst : AST::ElemDropInstruction) : Nil
       helper(Helper::ElemDrop, 0, imm: inst.elem_idx.to_u64)
     end
 
+    # Lowers `table.copy` to `Helper::TableCopy`.
     private def lower(inst : AST::TableCopyInstruction) : Nil
       helper(Helper::TableCopy, 3, imm: pack(inst.dest_table, inst.src_table))
     end
 
+    # Lowers `table.grow` to `Helper::TableGrow`.
     private def lower(inst : AST::TableGrowInstruction) : Nil
       helper(Helper::TableGrow, 2, [Types::ValueType::I64], inst.table_idx.to_u64)
     end
 
+    # Lowers `table.size` into `IR::Op::TableSize`.
     private def lower(inst : AST::TableSizeInstruction) : Nil
       emit(IR::Op::TableSize, dst: push_int, aux: inst.table_idx.to_i32)
     end
 
+    # Lowers `table.fill` to `Helper::TableFill`.
     private def lower(inst : AST::TableFillInstruction) : Nil
       helper(Helper::TableFill, 3, imm: inst.table_idx.to_u64)
     end
 
+    # Lowers `0xFC`-prefixed saturating float-to-int truncation instructions.
     private def lower(inst : AST::FcInstruction) : Nil
       # Saturating conversions are the only ones without immediates.
       a = pop_register
@@ -1171,6 +1270,7 @@ module Awsm::JIT
 
     # :section: References
 
+    # Lowers GC instructions without type immediates (`array.len`, `i31`, and `any`/`extern` conversions).
     private def lower(inst : AST::GcSimpleInstruction) : Nil
       case inst.gc_opcode
       when .array_len?
@@ -1192,6 +1292,7 @@ module Awsm::JIT
       end
     end
 
+    # Lowers type-indexed GC instructions (`struct.new*`, `array.new*`, `array.get*`, `array.set`, `array.fill`).
     private def lower(inst : AST::GcTypeInstruction) : Nil
       type = inst.type_idx
       case inst.gc_opcode
@@ -1221,10 +1322,12 @@ module Awsm::JIT
       emit(IR::Op::Publish) if @types.section[type].shared?
     end
 
+    # Returns the single-element result type tuple for helpers returning a GC reference.
     private def reference
       {Types::ValueType::AnyRef}
     end
 
+    # Lowers `struct.new` by allocating via `Helper::StructNew` and populating fields inline.
     private def struct_new(type : UInt32) : Nil
       fields = @types.section.struct_type(type).fields
       layout = @mod.struct_layout(type)
@@ -1259,6 +1362,7 @@ module Awsm::JIT
       emit(IR::Op::Move, dst: push_int, a: object)
     end
 
+    # Lowers `struct.get`, `struct.get_s`, `struct.get_u`, and `struct.set`.
     private def lower(inst : AST::GcStructFieldInstruction) : Nil
       field = @types.section.struct_type(inst.type_idx).fields[inst.field_idx]
       offset = @mod.struct_layout(inst.type_idx).offsets[inst.field_idx].to_u64
@@ -1274,6 +1378,7 @@ module Awsm::JIT
       end
     end
 
+    # Lowers `array.new_fixed` by allocating a default array and storing elements inline.
     private def lower(inst : AST::GcArrayNewFixedInstruction) : Nil
       storage = @mod.element_storage(inst.type_idx)
       initialize_object(inst.count.to_i32) do |i|
@@ -1285,6 +1390,7 @@ module Awsm::JIT
       publish(inst.type_idx)
     end
 
+    # Lowers segment-based array instructions (`array.new_data`, `array.new_elem`, `array.init_*`).
     private def lower(inst : AST::GcArraySegInstruction) : Nil
       imm = pack(inst.type_idx, inst.seg_idx)
       case inst.gc_opcode
@@ -1297,10 +1403,12 @@ module Awsm::JIT
       publish(inst.type_idx) if inst.gc_opcode.array_new_data? || inst.gc_opcode.array_new_elem?
     end
 
+    # Lowers `array.copy` to `Helper::ArrayCopy`.
     private def lower(inst : AST::GcArrayCopyInstruction) : Nil
       helper(Helper::ArrayCopy, 5, imm: @mod.element_storage(inst.dst_type_idx).value.to_u64)
     end
 
+    # Lowers `ref.test*` and `ref.cast*` instructions.
     private def lower(inst : AST::GcRefCastInstruction) : Nil
       if inst.gc_opcode.ref_test? || inst.gc_opcode.ref_test_null?
         value = pop_register
@@ -1318,6 +1426,7 @@ module Awsm::JIT
       end
     end
 
+    # Lowers `br_on_cast` and `br_on_cast_fail` with speculation guards.
     private def lower(inst : AST::GcBrOnCastInstruction) : Nil
       operand = @stack.last
       value = use(operand)
@@ -1335,11 +1444,13 @@ module Awsm::JIT
       end
     end
 
+    # Emits `IR::Op::TypeTest` checking whether *value* matches *type* into *dst*.
     private def type_test(value : Int32, type : Types::RefType, dst : Int32) : Nil
       kind, index, depth = test_kind(type.heap_type)
       emit(IR::Op::TypeTest, dst: dst, a: value, code: kind.value, aux: index, imm: depth, flag: type.nullable?)
     end
 
+    # Classifies heap *type* into `{TestKind, type_index, subtype_depth}` for `IR::Op::TypeTest`.
     private def test_kind(type : Types::HeapType) : {IR::TestKind, Int32, UInt64}
       if index = type.type_index
         final = @types.section[index].final?
@@ -1356,6 +1467,7 @@ module Awsm::JIT
       {kind, 0, 0_u64}
     end
 
+    # Lowers `throw` to `Helper::Throw` followed by an unreachable trap.
     private def lower(inst : AST::ThrowInstruction) : Nil
       helper(Helper::Throw, @mod.tag_params(inst.tag_idx).size, imm: inst.tag_idx.to_u64)
       trap(TrapCode::Unreachable)
@@ -1363,25 +1475,30 @@ module Awsm::JIT
 
     # :section: Vectors
 
+    # Lowers `v128.const` by pushing a 128-bit constant operand.
     private def lower(inst : AST::SimdConstInstruction) : Nil
       halves = inst.bytes.unsafe_as(StaticArray(UInt64, 2))
       push_constant(IR::RegClass::Vector, halves[0], halves[1])
     end
 
+    # Lowers `i8x16.shuffle` into `IR::Op::Shuffle`.
     private def lower(inst : AST::SimdShuffleInstruction) : Nil
       b, a = pop_register, pop_register
       lanes = inst.lanes.unsafe_as(StaticArray(UInt64, 2))
       emit(IR::Op::Shuffle, a: a, b: b, imm: lanes[0], imm2: lanes[1], dst: push(IR::RegClass::Vector))
     end
 
+    # Lowers a SIMD instruction without a lane immediate.
     private def lower(inst : AST::SimdInstruction) : Nil
       lower_vector(inst.simd_opcode, 0)
     end
 
+    # Lowers a SIMD instruction with an immediate lane index.
     private def lower(inst : AST::SimdLaneInstruction) : Nil
       lower_vector(inst.simd_opcode, inst.lane.to_i32)
     end
 
+    # Pops operands according to `Vector.shape(opcode)` and emits `IR::Op::Vector`.
     private def lower_vector(opcode : AST::SimdOpcode, lane : Int32) : Nil
       shape = Vector.shape(opcode)
       c = shape.operands > 2 ? pop_register : IR::NONE
@@ -1390,6 +1507,7 @@ module Awsm::JIT
       emit(IR::Op::Vector, a: a, b: b, c: c, code: opcode.value, aux: lane, dst: push(shape.result))
     end
 
+    # Lowers SIMD vector linear-memory loads and stores.
     private def lower(inst : AST::SimdMemInstruction) : Nil
       memory = inst.memarg.mem_idx.to_i32
       wide = @mod.memories[memory].memory64?
@@ -1403,6 +1521,7 @@ module Awsm::JIT
       end
     end
 
+    # Lowers `v128.load*_lane` and `v128.store*_lane`.
     private def lower(inst : AST::SimdMemLaneInstruction) : Nil
       memory = inst.memarg.mem_idx.to_i32
       wide = @mod.memories[memory].memory64?
@@ -1418,10 +1537,12 @@ module Awsm::JIT
       end
     end
 
+    # Fallback overload rejecting any unrecognized AST instruction.
     private def lower(inst : AST::Instruction) : Nil
       unsupported(inst)
     end
 
+    # Raises `Error::ValidationError` for an unexpected instruction *inst*.
     private def unsupported(inst : AST::Instruction) : NoReturn
       raise Error::ValidationError.new("Unexpected instruction #{inst.name}")
     end

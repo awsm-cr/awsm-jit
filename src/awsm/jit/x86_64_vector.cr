@@ -9,6 +9,7 @@ module Awsm::JIT
     private record Same, opcode : Int32, long : Bool = false, prefix : Prefix = Prefix::P66, swap : Bool = false,
       negate : Bool = false
 
+    # Table of two-operand SSE vector encodings indexed by `AST::SimdOpcode`.
     private SAME = begin
       table = {} of AST::SimdOpcode => Same
       {% for name, opcode in {
@@ -70,6 +71,7 @@ module Awsm::JIT
       table
     end
 
+    # Copies vector register *src* to *dst* unless they are the same register.
     private def copy(dst : UInt32, src : UInt32) : Nil
       masm.movaps(dst, src) unless dst == src
     end
@@ -94,15 +96,18 @@ module Awsm::JIT
       end
     end
 
+    # Bitwise-inverts all 128 bits of vector register *dst*.
     private def invert(dst : UInt32) : Nil
       ones(V0)
       p66(0xEF, dst, V0)
     end
 
+    # Emits packed floating-point comparison (`cmpps`/`cmppd`) with *predicate*.
     private def compare_lanes(double : Bool, dst : UInt32, b : UInt32, predicate : Int32) : Nil
       masm.sse_imm(packed(double), 0xC2, dst, b, predicate)
     end
 
+    # Returns the SSE prefix for packed single-precision (`None`) or double-precision (`P66`).
     private def packed(double : Bool) : Prefix
       double ? Prefix::P66 : Prefix::None
     end
@@ -123,6 +128,7 @@ module Awsm::JIT
       {0x20, 0x23, 0x25}[size] + (signed ? 0 : 0x10)
     end
 
+    # Emits `pshufd` on *src* into *dst* with immediate lane permutation *order*.
     private def shuffle_dwords(dst : UInt32, src : UInt32, order : Int32) : Nil
       masm.sse_imm(Prefix::P66, 0x70, dst, src, order)
     end
@@ -142,6 +148,7 @@ module Awsm::JIT
       end
     end
 
+    # Inserts *src* into *lane* of *dst* for log2 lane width *size*.
     private def insert(size : Int32, dst : UInt32, lane : Int32, src : Asm::X86_64::Operand) : Nil
       case size
       when 0 then masm.sse3a(0x20, dst, src, lane)
@@ -150,6 +157,7 @@ module Awsm::JIT
       end
     end
 
+    # Extracts *lane* of *src* into integer register *dst* for log2 lane width *size*.
     private def extract(size : Int32, dst : UInt32, src : UInt32, lane : Int32) : Nil
       case size
       when 0 then masm.sse3a(0x14, src, dst, lane)
@@ -158,6 +166,7 @@ module Awsm::JIT
       end
     end
 
+    # Emits SSE code for SIMD *opcode* that is not handled by `SAME` or `FLOAT_COMPARISONS`.
     private def vector_special(opcode : AST::SimdOpcode, inst : IR::Inst, dst : UInt32, a : UInt32, b : UInt32) : Nil
       size = lane_size(opcode)
       double = size == 3
@@ -304,6 +313,7 @@ module Awsm::JIT
       end
     end
 
+    # Emits SSE code for conversion, truncation, widening, and extending-multiply SIMD opcodes.
     private def vector_widening(opcode : AST::SimdOpcode, size : Int32, dst : UInt32, a : UInt32, b : UInt32) : Nil
       name = opcode.to_name
       signed = name.ends_with?("_s")
@@ -382,17 +392,20 @@ module Awsm::JIT
       end
     end
 
+    # Loads a 128-bit vector with *value* replicated across all four `f32` lanes.
     private def splat_constant(dst : UInt32, value : Float32) : Nil
       bits = value.unsafe_as(UInt32).to_u64
       bits |= bits << 32
       load_float_constant(IR::RegClass::Vector, dst, bits, bits)
     end
 
+    # Loads a 128-bit vector with *value* replicated across both `f64` lanes.
     private def splat_constant(dst : UInt32, value : Float64) : Nil
       bits = value.unsafe_as(UInt64)
       load_float_constant(IR::RegClass::Vector, dst, bits, bits)
     end
 
+    # Sign- or zero-extends the low or *high* half of *a* from log2 lane width *size* into *dst*.
     private def extend_lanes(size : Int32, signed : Bool, high : Bool, dst : UInt32, a : UInt32) : Nil
       if high
         shuffle_dwords(dst, a, 0xEE)
@@ -401,6 +414,7 @@ module Awsm::JIT
       masm.sse38(extension(size, signed), dst, a)
     end
 
+    # Emits `roundps`/`roundpd` on *a* into *dst* with IEEE rounding *mode*.
     private def round(double : Bool, mode : Int32, dst : UInt32, a : UInt32) : Nil
       masm.sse3a(double ? 0x09 : 0x08, dst, a, mode | 8)
     end
@@ -419,6 +433,7 @@ module Awsm::JIT
       invert(dst) if name.ends_with?("t_u")
     end
 
+    # Shifts each lane of *a* by *amount* modulo lane width using *op*.
     private def shift(op : Shift, size : Int32, dst : UInt32, a : UInt32, amount : UInt32) : Nil
       masm.mov(false, T0, amount)
       masm.alu_imm(Alu::And, false, T0, (8 << size) - 1)
@@ -486,6 +501,7 @@ module Awsm::JIT
       p66(0xFC, dst, V0)
     end
 
+    # Emits `i64x2.mul` by decomposing each 64-bit product into 32-bit `pmuludq` parts.
     private def multiply_wide(dst : UInt32, a : UInt32, b : UInt32) : Nil
       copy(V0, a)
       shift_lanes(Shift::Shr, 3, V0, 32)
@@ -512,6 +528,7 @@ module Awsm::JIT
       quiet(double, dst, V0) { masm.sse(prefix, 0x56, V0, dst) }
     end
 
+    # Emits lane-wise WebAssembly floating-point maximum handling `-0.0` and NaN.
     private def maximum_lanes(double : Bool, dst : UInt32, a : UInt32, b : UInt32) : Nil
       prefix = packed(double)
       copy(V0, b)
@@ -534,6 +551,7 @@ module Awsm::JIT
       masm.sse(packed(double), 0x55, dst, src) # andn
     end
 
+    # Emits saturating unsigned `i32x4` truncation of `f32x4` *a* into *dst*.
     private def truncate_unsigned(dst : UInt32, a : UInt32) : Nil
       p66(0xEF, V1, V1)
       copy(dst, a)
@@ -551,6 +569,7 @@ module Awsm::JIT
       p66(0xFE, dst, V0)
     end
 
+    # Emits `i8x16.shuffle` using one or two `pshufb` instructions.
     private def shuffle(inst : IR::Inst, dst : UInt32) : Nil
       if source = only_source?(inst)
         copy(V0, use(source, 0))

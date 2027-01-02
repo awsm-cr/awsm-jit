@@ -33,11 +33,14 @@ module Awsm::JIT
     # continue at `offset`.
     record Handler, from : UInt32, to : UInt32, offset : UInt32
 
+    # Index of the function in the module's function index space, or `UInt32::MAX`
+    # for standalone constant expressions.
     getter index : UInt32
+    # Encoded native machine code bytes.
     getter code : Bytes
-    # Sorted by offset.
+    # Call-site offsets and Wasm instruction positions, sorted by offset.
     getter sites : Array(Site)
-    # Innermost first.
+    # Exception handler ranges and landing-pad offsets, innermost first.
     getter handlers : Array(Handler)
     # Accesses that the processor checks, by the offset where they begin. What
     # faults belongs to the last one before it.
@@ -50,6 +53,7 @@ module Awsm::JIT
     # instructions. Sorted by that number.
     getter loops : Array(Site)
 
+    # Creates a `CompiledFunction` holding assembled *code* and its metadata tables.
     def initialize(@index, @code, @sites, @handlers, @accesses = [] of Site, @quantum = 0_u32, @loops = [] of Site)
     end
   end
@@ -59,6 +63,11 @@ module Awsm::JIT
   # This class decides where values live and what surrounds calls; subclasses
   # only know how to encode operations on machine registers. By convention no
   # machine register survives a call, except those with a fixed role.
+  #
+  # ```
+  # ir = Awsm::JIT::Lowering.lower(info, 0_u32, metered: false)
+  # compiled = Awsm::JIT::CodeGen.generate(Awsm::JIT::Architecture.host, info, ir, optimize: true)
+  # ```
   abstract class CodeGen
     # The first *size* bytes from an address exist in *memory*.
     private record Checked, memory : Int32, size : UInt64
@@ -100,6 +109,8 @@ module Awsm::JIT
     @inst : IR::Inst
     @labels : Array(Asm::Label)
 
+    # Initializes the code generator for *function* in *mod*, running register
+    # allocation when *optimize* is true.
     def initialize(@mod : ModuleInfo, @function : IR::Function, @optimize : Bool)
       @layout = @mod.layout
       @work = Work.current?
@@ -129,8 +140,9 @@ module Awsm::JIT
 
     # :section: What an architecture provides
 
-    # Machine registers that values can be assigned to.
+    # Machine integer registers that values can be assigned to.
     private abstract def int_registers : Array(UInt32)
+    # Machine floating-point/vector registers that values can be assigned to.
     private abstract def float_registers : Array(UInt32)
 
     # Machine registers that code for *inst* uses for itself although values may be
@@ -144,74 +156,122 @@ module Awsm::JIT
       false
     end
 
-    # Registers for operands that live in slots: at least three of each.
+    # Integer scratch register *n* for operands that live in slots (at least three).
     private abstract def int_scratch(n : Int32) : UInt32
+    # Floating-point/vector scratch register *n* for operands that live in slots (at least three).
     private abstract def float_scratch(n : Int32) : UInt32
 
+    # Loads frame *slot* into machine *register* according to *reg_class*.
     private abstract def load_slot(reg_class : IR::RegClass, register : UInt32, slot : Int32) : Nil
+    # Stores machine *register* into frame *slot* according to *reg_class*.
     private abstract def store_slot(reg_class : IR::RegClass, register : UInt32, slot : Int32) : Nil
+    # Stores 64-bit immediate *value* directly into frame *slot*.
     private abstract def store_slot_constant(slot : Int32, value : UInt64) : Nil
+    # Copies machine register *src* to *dst* within *reg_class*.
     private abstract def move(reg_class : IR::RegClass, dst : UInt32, src : UInt32) : Nil
+    # Materializes 64-bit integer immediate *value* into *dst*.
     private abstract def load_constant(dst : UInt32, value : UInt64) : Nil
+    # Materializes a floating-point or 128-bit vector constant (*low*, *high*) into *dst*.
     private abstract def load_float_constant(reg_class : IR::RegClass, dst : UInt32, low : UInt64, high : UInt64) : Nil
 
+    # Emits the function prologue, stack-limit check, and baseline tier-up countdown.
     private abstract def emit_entry : Nil
+    # Emits the function epilogue and return instruction.
     private abstract def emit_return : Nil
     # Reestablishes the fixed registers in an exception handler.
     private abstract def emit_landing : Nil
+    # Emits an unconditional branch to *label*.
     private abstract def emit_jump(label : Asm::Label) : Nil
+    # Emits a conditional branch to *label* when *test* succeeds.
     private abstract def emit_jump_if(test : Test, label : Asm::Label) : Nil
+    # Emits a bounds-clamped indirect jump table indexed by *index* into *targets*.
     private abstract def emit_jump_table(index : UInt32, targets : Array(Asm::Label)) : Nil
+    # Emits a trap stub for `TrapCode` *code* at Wasm instruction *position*.
     private abstract def emit_trap(code : UInt32, position : UInt32) : Nil
+    # Emits the shared tail code that dispatches traps to `Stub::Raise`.
     private abstract def emit_traps_end : Nil
 
     # Compares *a* with *b*, or with *imm* if *b* is nil.
     private abstract def compare(code : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Test
+    # Returns the logical negation of *test*.
     private abstract def invert(test : Test) : Test
+    # Sets *dst* to 1 if *test* holds, or 0 otherwise.
     private abstract def set_if(test : Test, dst : UInt32) : Nil
+    # Sets *dst* to *a* if *test* holds, or *b* otherwise, without branching.
     private abstract def select_if(reg_class : IR::RegClass, test : Test, dst : UInt32, a : UInt32, b : UInt32) : Nil
     # dst = the test holds ? a : 0
     private abstract def keep_if(test : Test, dst : UInt32, a : UInt32) : Nil
+    # Emits a non-comparison numeric instruction *code* on *a* and optional *b*/*imm* into *dst*.
     private abstract def numeric(code : UInt32, dst : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Nil
+    # Emits a SIMD vector operation for *inst* into *dst*.
     private abstract def vector(inst : IR::Inst, dst : UInt32) : Nil
+    # Emits a SIMD `i8x16.shuffle` for *inst* into *dst*.
     private abstract def shuffle(inst : IR::Inst, dst : UInt32) : Nil
 
-    # Loads or stores a field of the instance or context.
+    # Loads a 64-bit word at *offset* from the current `Abi::Instance` into *dst*.
     private abstract def load_instance(dst : UInt32, offset : Int32) : Nil
+    # Computes the address of `instance + offset` into *dst*.
     private abstract def address_instance(dst : UInt32, offset : Int32) : Nil
+    # Loads a field of *storage* width at *base* + *offset* into *dst*.
     private abstract def load_field(storage : Storage, signed : Bool, reg_class : IR::RegClass, dst : UInt32, base : UInt32, offset : Int32) : Nil
+    # Stores *src* into a field of *storage* width at *base* + *offset*.
     private abstract def store_field(storage : Storage, reg_class : IR::RegClass, src : UInt32, base : UInt32, offset : Int32) : Nil
 
+    # Emits a bounds-checked linear memory load for *inst* into *dst*.
     private abstract def load_memory(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+    # Emits a bounds-checked linear memory store of *value* for *inst*.
     private abstract def store_memory(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
+    # Emits a bounds-checked SIMD lane load replacing one lane of *vector* into *dst*.
     private abstract def load_lane(inst : IR::Inst, address : UInt32, vector : UInt32, dst : UInt32) : Nil
+    # Emits a bounds-checked SIMD lane store from *vector*.
     private abstract def store_lane(inst : IR::Inst, address : UInt32, vector : UInt32) : Nil
+    # Loads the current page count of *memory* into *dst*.
     private abstract def memory_size(memory : Int32, dst : UInt32) : Nil
-    # The address must be a multiple of the size of an atomic access.
+    # Emits a bounds- and alignment-checked atomic load from linear memory into *dst*.
     private abstract def atomic_load(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+    # Emits a bounds- and alignment-checked atomic store of *value* to linear memory.
     private abstract def atomic_store(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
+    # Emits a bounds- and alignment-checked atomic read-modify-write or compare-exchange on linear memory.
     private abstract def atomic_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
+    # Emits a full sequential-consistency memory fence.
     private abstract def fence : Nil
+    # Emits a processor spin-loop pause hint.
     private abstract def pause : Nil
+    # Computes the native address of a global, table slot, struct field, or array element into *dst*.
     private abstract def cell_address(inst : IR::Inst, a : UInt32?, b : UInt32?, dst : UInt32) : Nil
+    # Emits an atomic load from aligned native *address* into *dst*.
     private abstract def cell_load(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
+    # Emits an atomic store of *value* to aligned native *address*.
     private abstract def cell_store(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
+    # Emits an atomic read-modify-write or compare-exchange on aligned native *address*.
     private abstract def cell_modify(inst : IR::Inst, address : UInt32, operand : UInt32, replacement : UInt32?, dst : UInt32) : Nil
+    # Emits a barrier publishing prior writes (and optionally ordering prior *reads*).
     private abstract def publish(reads : Bool) : Nil
+    # Computes the native address of thread-local *global* into *dst*, or zero if unallocated.
     private abstract def thread_local(global : Int32, dst : UInt32) : Nil
     # Loads the size of a table that other threads may grow, so that everything
     # is visible that they did before.
     private abstract def load_shared_table_size(dst : UInt32, table : UInt32) : Nil
+    # Emits a bounds-checked read of *index* from the table in *inst* into *dst*.
     private abstract def table_get(inst : IR::Inst, index : UInt32, dst : UInt32) : Nil
+    # Emits a bounds-checked write of *value* at *index* into the table in *inst*.
     private abstract def table_set(inst : IR::Inst, index : UInt32, value : UInt32) : Nil
+    # Emits a null- and bounds-checked element read from *array* at *index* into *dst*.
     private abstract def array_get(inst : IR::Inst, array : UInt32, index : UInt32, dst : UInt32) : Nil
+    # Emits a null- and bounds-checked element write of *value* to *array* at *index*.
     private abstract def array_set(inst : IR::Inst, array : UInt32, index : UInt32, value : UInt32) : Nil
+    # Tests whether *value* matches the reference type encoded in *inst*, storing 0 or 1 in *dst*.
     private abstract def type_test(inst : IR::Inst, value : UInt32, dst : UInt32) : Nil
+    # Loads the pending exception pointer from `Abi::Context#exception` into *dst*.
     private abstract def load_exception(dst : UInt32) : Nil
 
+    # Emits a direct (or *tail*) call to function *index* with arguments at frame slot *base*.
     private abstract def call(index : Int32, base : Int32, tail : Bool) : Nil
+    # Emits an indirect (or tail) call through the table in *inst* at *index*.
     private abstract def call_indirect(inst : IR::Inst, index : UInt32) : Nil
+    # Emits a call (or tail call) through function reference *function*.
     private abstract def call_ref(inst : IR::Inst, function : UInt32) : Nil
+    # Emits a call to runtime *helper* passing frame slot *base* and *imm*.
     private abstract def call_helper(helper : Helper, base : Int32, imm : UInt64) : Nil
 
     # Lane numbers in a vector, for each lane of a half.
@@ -234,23 +294,26 @@ module Awsm::JIT
     # Counts a call or an iteration of baseline code that is about to run *size*
     # instructions, going to *slow* when there were enough to optimize the function.
     private abstract def count_down(size : Int32, slow : Asm::Label) : Nil
+    # Emits a call to shared runtime *stub*.
     private abstract def call_stub(stub : Stub) : Nil
     # The register with the argument of a stub.
     private abstract def stub_argument : UInt32
 
-    # Surround what looks at the quantum in the context, on architectures that only
-    # sometimes have it in a register.
+    # Stores the cached quantum register back to `Abi::Context#quantum` on
+    # architectures that keep it in a register only for some functions.
     private def store_quantum : Nil
     end
 
+    # Returns the 1-based index of the register holding the quantum for `Stub::Fault`, or 0.
     private def saved_quantum : UInt32
       0_u32
     end
 
-    # :ditto:
+    # Reloads the cached quantum register from `Abi::Context#quantum`.
     private def load_quantum : Nil
     end
 
+    # Returns the target-specific macro-assembler instance.
     private abstract def masm
 
     # :section: Driver
@@ -287,6 +350,7 @@ module Awsm::JIT
       @constants[{low, high}] ||= masm.label
     end
 
+    # Emits the 16-byte aligned constant pool at the end of the function.
     private def emit_constants : Nil
       return if @constants.empty?
       masm.align(16)
@@ -296,8 +360,10 @@ module Awsm::JIT
       end
     end
 
+    # Emits a 64-bit little-endian constant word into the constant pool.
     private abstract def emit_number(value : UInt64) : Nil
 
+    # Loads live parameters into their assigned registers and zero-initializes live locals.
     private def load_initial_locals : Nil
       @function.local_count.times do |local|
         next unless @allocation.initial_locals.includes?(local)
@@ -324,6 +390,7 @@ module Awsm::JIT
       @allocation.across[@index]?.try(&.each { |register| yield register })
     end
 
+    # Spills all dirty register-allocated values live across the current instruction.
     private def save_live : Nil
       each_live do |register|
         next unless @clean.add?(register)
@@ -331,6 +398,7 @@ module Awsm::JIT
       end
     end
 
+    # Reloads all register-allocated values live across the current instruction.
     private def restore_live : Nil
       each_live do |register|
         load_slot(@registers[register].reg_class, @locations[register].to_u32, slot_of(register))
@@ -356,6 +424,7 @@ module Awsm::JIT
       trap_label(code.value)
     end
 
+    # Label of code that raises raw trap *code* for the current instruction.
     private def trap_label(code : UInt32) : Asm::Label
       @traps[{code, @inst.position}] ||= masm.label
     end
@@ -433,6 +502,7 @@ module Awsm::JIT
       (size - 1) // WASM_PAGE < @mod.memories[memory].limits.min
     end
 
+    # Size of one WebAssembly linear memory page in bytes (64 KiB).
     private WASM_PAGE = 65536_u64
 
     # Whether *size* bytes from the address in *register* are in bounds because
@@ -444,6 +514,7 @@ module Awsm::JIT
 
     # :section: Locations
 
+    # Returns the home value-frame slot of virtual *register*.
     private def slot_of(register : Int32) : Int32
       @registers[register].slot
     end
@@ -484,6 +555,7 @@ module Awsm::JIT
 
     # :section: Translation
 
+    # Translates a single IR instruction *inst* into target machine code.
     private def translate(inst : IR::Inst) : Nil
       case inst.op
       in .label?
@@ -651,7 +723,9 @@ module Awsm::JIT
       end
     end
 
-    private EQZ   = AST::Opcode::I32Eqz.value.to_u32
+    # Numeric opcode for `i32.eqz`.
+    private EQZ = AST::Opcode::I32Eqz.value.to_u32
+    # Numeric opcode for `i64.eqz`.
     private EQZ64 = AST::Opcode::I64Eqz.value.to_u32
 
     # Compares virtual registers; *b* may be `IR::IMM` or `IR::NONE`.
@@ -660,6 +734,7 @@ module Awsm::JIT
       compare(code, left, b >= 0 ? use(b, n == 0 ? 1 : 3) : nil, imm)
     end
 
+    # Traps with `TrapCode` `inst.aux` if *object* is null (when `inst.aux != 0`).
     private def check_null(inst : IR::Inst, object : UInt32) : Nil
       return if inst.aux == 0
       emit_jump_if(compare(EQZ64, object, nil, 0_u64), trap_label(inst.aux.to_u32))
@@ -676,12 +751,14 @@ module Awsm::JIT
       AST::AtomicOpcode.new(inst.code).access_size.not_nil!.trailing_zeros_count.to_i32
     end
 
+    # Loads the address of global `inst.aux` into scratch 0 and yields it with its `Storage`.
     private def global(inst : IR::Inst, & : UInt32, Storage ->) : Nil
       cell = int_scratch(0)
       load_instance(cell, @layout.globals + inst.aux * 8)
       yield cell, @mod.globals[inst.aux].value_type.v128? ? Storage::B128 : Storage::B64
     end
 
+    # Translates `IR::Op::Move` between registers and/or frame slots.
     private def translate_move(inst : IR::Inst) : Nil
       reg_class = @registers[inst.dst].reg_class
       if @locations[inst.dst] >= 0 || @locations[inst.a] < 0
@@ -701,6 +778,7 @@ module Awsm::JIT
       end
     end
 
+    # Translates `IR::Op::Const` into a register or directly into its frame slot.
     private def translate_constant(inst : IR::Inst) : Nil
       if @locations[inst.dst] < 0
         store_slot_constant(slot_of(inst.dst), inst.imm)
@@ -712,6 +790,7 @@ module Awsm::JIT
       end
     end
 
+    # Translates `IR::Op::Spill`, eliding redundant writes to a clean home slot.
     private def translate_spill(inst : IR::Inst) : Nil
       return store_slot_constant(inst.aux, inst.imm) if inst.a == IR::IMM
       home = slot_of(inst.a) == inst.aux
@@ -724,6 +803,7 @@ module Awsm::JIT
       end
     end
 
+    # Translates `IR::Op::Reload` from frame slot `inst.aux` into `inst.dst`.
     private def translate_reload(inst : IR::Inst) : Nil
       home = slot_of(inst.dst) == inst.aux
       return if home && @locations[inst.dst] < 0
@@ -731,6 +811,7 @@ module Awsm::JIT
       @clean << inst.dst if home
     end
 
+    # Translates `IR::Op::Numeric` as either a comparison or an arithmetic/conversion op.
     private def translate_numeric(inst : IR::Inst) : Nil
       if Numeric.comparison?(inst.code)
         test = compare(inst.code, inst.a, inst.b, inst.imm)
@@ -742,6 +823,7 @@ module Awsm::JIT
       end
     end
 
+    # Translates `IR::Op::Charge`, emitting a deferred yield path and OSR loop entry/countdown.
     private def translate_charge(inst : IR::Inst) : Nil
       return if inst.imm == 0
       index = @index
