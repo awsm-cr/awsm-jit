@@ -6,6 +6,7 @@ module Awsm::JIT
     # Operand order and encoding of instructions that take two vectors.
     private record Same, u : Int32, size : Int32, op : Int32, swap : Bool = false, negate : Bool = false
 
+    # Table of NEON "three same" encodings indexed by `AST::SimdOpcode`.
     private SAME = begin
       table = {} of AST::SimdOpcode => Same
       {% for shape, size in {"I8x16" => 0, "I16x8" => 1, "I32x4" => 2, "I64x2" => 3} %}
@@ -117,6 +118,7 @@ module Awsm::JIT
       end
     end
 
+    # Emits NEON code for SIMD *opcode* that is not covered by `SAME` or `MISC`.
     private def vector_special(opcode : AST::SimdOpcode, inst : IR::Inst, dst : UInt32, a : UInt32, b : UInt32) : Nil
       size = lane_size(opcode)
       case opcode
@@ -238,17 +240,20 @@ module Awsm::JIT
       masm.vbsl(dst, b, a)
     end
 
+    # Emits a fused multiply-add or multiply-subtract (`fmla`/`fmls`) on *a*, *b*, and `inst.c`.
     private def multiply_add(size : Int32, inst : IR::Inst, dst : UInt32, a : UInt32, b : UInt32) : Nil
       masm.vmov(V0, use(inst.c, 2))
       masm.simd_same(0, size, 0x19, V0, a, b)
       masm.vmov(dst, V0)
     end
 
+    # Emits a saturating narrow of *a* (low half) and *b* (high half) into *dst*.
     private def narrow(u : Int32, op : Int32, size : Int32, dst : UInt32, a : UInt32, b : UInt32) : Nil
       masm.simd_misc(u, size, op, dst, a, q: false)
       masm.simd_misc(u, size, op, dst, b)
     end
 
+    # Emits a variable-count lane shift of *a* by *amount* modulo lane width.
     private def shift(u : Int32, size : Int32, dst : UInt32, a : UInt32, amount : UInt32, left : Bool) : Nil
       masm.and_imm(false, T0, amount, (8_u64 << size) - 1)
       masm.sub(false, T0, ZR, T0) unless left
@@ -263,6 +268,7 @@ module Awsm::JIT
       masm.simd_same(0, size, 0x17, dst, V0, V1)
     end
 
+    # Extracts the sign bit of each lane of *a* into the low bits of integer register *dst*.
     private def bitmask(size : Int32, dst : UInt32, a : UInt32) : Nil
       if size == 3
         masm.umov(3, T0, a, 0)
@@ -290,6 +296,7 @@ module Awsm::JIT
       masm.fmov_to_int(false, dst, V0)
     end
 
+    # Emits `i8x16.shuffle` using `tbl` over one or two source vectors.
     private def shuffle(inst : IR::Inst, dst : UInt32) : Nil
       if source = only_source?(inst)
         load_float_constant(IR::RegClass::Vector, V1, inst.imm & LANES, inst.imm2 & LANES)

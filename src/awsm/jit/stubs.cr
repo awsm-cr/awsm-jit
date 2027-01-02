@@ -17,6 +17,7 @@ module Awsm::JIT
     # Machine code and the offset of each stub.
     record Code, bytes : Bytes, offsets : Array(Int32)
 
+    # Generates all shared runtime stubs for *architecture*.
     def self.generate(architecture : Architecture) : Code
       case architecture
       in .a_arch64? then AArch64.new.generate
@@ -35,43 +36,59 @@ module Awsm::JIT
 
     # Loads code that has the layout of `Stub`.
     private module Emitter
+      # Records the current assembler offset for *stub* and verifies enum order.
       private macro bind_stub(stub)
         @offsets << masm.offset
         raise "BUG: stubs out of order" unless @offsets.size - 1 == Stub::{{stub}}.value
       end
     end
 
+    # Emits shared runtime stubs and lazy-entry trampolines for AArch64.
     class AArch64
       include Emitter
 
-      private CONTEXT     = CodeGen::AArch64::CONTEXT
-      private INSTANCE    = CodeGen::AArch64::INSTANCE
-      private FRAME       = CodeGen::AArch64::FRAME
-      private MEMORY      = CodeGen::AArch64::MEMORY
+      # Fixed register holding the `Abi::Context*`.
+      private CONTEXT = CodeGen::AArch64::CONTEXT
+      # Fixed register holding the current `Abi::Instance*`.
+      private INSTANCE = CodeGen::AArch64::INSTANCE
+      # Fixed register holding the value frame pointer.
+      private FRAME = CodeGen::AArch64::FRAME
+      # Fixed register holding the base address of memory 0.
+      private MEMORY = CodeGen::AArch64::MEMORY
+      # Fixed register holding the byte size of memory 0.
       private MEMORY_SIZE = CodeGen::AArch64::MEMORY_SIZE
-      private QUANTUM     = CodeGen::AArch64::QUANTUM
-      private T0          = 16_u32
-      private T1          = 17_u32
-      private FP          = Asm::AArch64::FP
-      private LR          = Asm::AArch64::LR
-      private SP          = Asm::AArch64::SP
-      private SAVED       = 160
+      # Fixed register holding the remaining execution quantum.
+      private QUANTUM = CodeGen::AArch64::QUANTUM
+      # First intra-stub scratch register (`x16`).
+      private T0 = 16_u32
+      # Second intra-stub scratch register (`x17`).
+      private T1 = 17_u32
+      # Frame pointer register (`x29`).
+      private FP = Asm::AArch64::FP
+      # Link register (`x30`).
+      private LR = Asm::AArch64::LR
+      # Stack pointer register.
+      private SP = Asm::AArch64::SP
+      # Stack frame size in bytes used by `Stub::Enter` to preserve callee-saved registers.
+      private SAVED = 160
 
+      # Underlying AArch64 macro-assembler.
       private getter masm = Asm::AArch64.new
       @offsets = [] of Int32
 
-      # Like all code, nothing runs past a return or jump here, not even while a
-      # processor guesses.
+      # Emits a return followed by a speculation barrier when guarded.
       private def ret : Nil
         masm.ret
         masm.speculation_barrier if Asm::Speculation::GUARDED
       end
 
+      # Emits an indirect branch to *target* followed by a speculation barrier when guarded.
       private def jump(target : UInt32) : Nil
         masm.br(target)
         masm.speculation_barrier if Asm::Speculation::GUARDED
       end
 
+      # Assembles all `Stub` entry points and returns the resulting `Code`.
       def generate : Code
         returned = masm.label
         raise_pending = masm.label
@@ -239,6 +256,7 @@ module Awsm::JIT
         Code.new(masm.finish, @offsets)
       end
 
+      # Assembles lazy-compilation entry trampolines for each function index in *indices*.
       def lazy_entries(indices : Range(Int32, Int32)) : Code
         common = masm.label
         indices.each do |index|
@@ -265,11 +283,13 @@ module Awsm::JIT
         end
       end
 
+      # Pushes a minimal frame record (`fp` and `lr`) on entry to a stub.
       private def enter_stub : Nil
         masm.stp_pre(FP, LR, SP, -16)
         masm.mov_sp(FP, SP)
       end
 
+      # Pops the frame record saved by `#enter_stub`.
       private def leave_stub : Nil
         masm.ldp_post(FP, LR, SP, 16)
       end
@@ -288,19 +308,23 @@ module Awsm::JIT
         masm.ldr(T1, T0, offsetof(Abi::Function, @code).to_i64)
       end
 
+      # Reloads `MEMORY` and `MEMORY_SIZE` from the current `INSTANCE`'s memory 0.
       private def load_memory : Nil
         masm.ldr(T1, INSTANCE, offsetof(Abi::Instance, @memory0).to_i64)
         masm.ldp(MEMORY, MEMORY_SIZE, T1)
       end
 
+      # Loads a 64-bit field at *offset* from `CONTEXT` into *register*.
       private def load_context(register : UInt32, offset : Int32) : Nil
         masm.ldr(register, CONTEXT, offset.to_i64)
       end
 
+      # Stores a 64-bit *register* into `CONTEXT` at *offset*.
       private def store_context(register : UInt32, offset : Int32) : Nil
         masm.str(register, CONTEXT, offset.to_i64)
       end
 
+      # Loads entry *index* from `Abi::Context#table` into *register*.
       private def load_table(register : UInt32, index : Int32) : Nil
         load_context(register, offsetof(Abi::Context, @table))
         masm.ldr(register, register, index.to_i64 * 8)
@@ -314,42 +338,63 @@ module Awsm::JIT
       end
     end
 
+    # Emits shared runtime stubs and lazy-entry trampolines for x86-64.
     class X86_64
       include Emitter
 
+      # Memory operand helper alias.
       private alias Mem = Asm::X86_64::Mem
+      # ALU opcode helper alias.
       private alias Alu = Asm::X86_64::Alu
+      # Condition code helper alias.
       private alias Cond = Asm::X86_64::Cond
 
-      private CONTEXT  = CodeGen::X86_64::CONTEXT
+      # Fixed register holding the `Abi::Context*`.
+      private CONTEXT = CodeGen::X86_64::CONTEXT
+      # Fixed register holding the current `Abi::Instance*`.
       private INSTANCE = CodeGen::X86_64::INSTANCE
-      private FRAME    = CodeGen::X86_64::FRAME
-      private RAX      = Asm::X86_64::RAX
-      private RCX      = Asm::X86_64::RCX
-      private RDX      = Asm::X86_64::RDX
-      private RSP      = Asm::X86_64::RSP
-      private RBP      = Asm::X86_64::RBP
-      private RSI      = Asm::X86_64::RSI
-      private RDI      = Asm::X86_64::RDI
-      private R8       = Asm::X86_64::R8
-      private T0       = Asm::X86_64::R10
-      private T1       = Asm::X86_64::R11
+      # Fixed register holding the value frame pointer.
+      private FRAME = CodeGen::X86_64::FRAME
+      # Return-value and scratch register `rax`.
+      private RAX = Asm::X86_64::RAX
+      # Fourth argument / scratch register `rcx`.
+      private RCX = Asm::X86_64::RCX
+      # Third argument / scratch register `rdx`.
+      private RDX = Asm::X86_64::RDX
+      # Native stack pointer `rsp`.
+      private RSP = Asm::X86_64::RSP
+      # Native frame pointer `rbp`.
+      private RBP = Asm::X86_64::RBP
+      # Second argument register `rsi`.
+      private RSI = Asm::X86_64::RSI
+      # First argument register `rdi`.
+      private RDI = Asm::X86_64::RDI
+      # Fifth argument register `r8`.
+      private R8 = Asm::X86_64::R8
+      # First intra-stub scratch register (`r10`).
+      private T0 = Asm::X86_64::R10
+      # Second intra-stub scratch register (`r11`).
+      private T1 = Asm::X86_64::R11
       # Registers that C functions preserve. rbp is saved separately.
       private SAVED = [Asm::X86_64::RBX, Asm::X86_64::R12, Asm::X86_64::R13, Asm::X86_64::R14, Asm::X86_64::R15]
 
+      # Underlying x86-64 macro-assembler.
       private getter masm = Asm::X86_64.new
       @offsets = [] of Int32
 
+      # Emits a return followed by `int3` as a speculation barrier when guarded.
       private def ret : Nil
         masm.ret
         masm.int3 if Asm::Speculation::GUARDED
       end
 
+      # Emits an indirect jump to *target* followed by `int3` when guarded.
       private def jump(target : Asm::X86_64::Operand) : Nil
         masm.jmp_indirect(target)
         masm.int3 if Asm::Speculation::GUARDED
       end
 
+      # Assembles all `Stub` entry points and returns the resulting `Code`.
       def generate : Code
         returned = masm.label
         raise_pending = masm.label
@@ -516,6 +561,7 @@ module Awsm::JIT
         Code.new(masm.finish, @offsets)
       end
 
+      # Assembles lazy-compilation entry trampolines for each function index in *indices*.
       def lazy_entries(indices : Range(Int32, Int32)) : Code
         common = masm.label
         indices.each do |index|
@@ -529,15 +575,18 @@ module Awsm::JIT
         Code.new(masm.finish, @offsets)
       end
 
+      # Returns a memory operand addressing *offset* within `CONTEXT`.
       private def context(offset : Int32) : Mem
         Mem.new(CONTEXT, offset)
       end
 
+      # Pushes `rbp` and establishes a stub stack frame.
       private def enter_stub : Nil
         masm.push(RBP)
         masm.mov(true, RBP, RSP)
       end
 
+      # Tears down the stub stack frame created by `#enter_stub`.
       private def leave_stub : Nil
         masm.mov(true, RSP, RBP)
         masm.pop(RBP)
@@ -557,6 +606,7 @@ module Awsm::JIT
         enter_memory
       end
 
+      # Reloads `MEMORY` and `Abi::Context#memory_size` for the active `INSTANCE`.
       private def enter_memory : Nil
         CodeGen::X86_64.enter_memory(masm)
       end

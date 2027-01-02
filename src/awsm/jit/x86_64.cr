@@ -11,31 +11,51 @@ module Awsm::JIT
   # There are too few registers to keep the size of the memory
   # and the quantum in one, so these are in the context.
   class CodeGen::X86_64 < CodeGen
+    # Condition code alias for `Asm::X86_64::Cond`.
     alias Cond = Asm::X86_64::Cond
+    # Memory operand alias for `Asm::X86_64::Mem`.
     alias Mem = Asm::X86_64::Mem
+    # ALU opcode alias for `Asm::X86_64::Alu`.
     private alias Alu = Asm::X86_64::Alu
+    # Shift opcode alias for `Asm::X86_64::Shift`.
     private alias Shift = Asm::X86_64::Shift
+    # SSE prefix alias for `Asm::X86_64::Prefix`.
     private alias Prefix = Asm::X86_64::Prefix
 
-    # Registers with a fixed role in all generated code.
-    CONTEXT  = Asm::X86_64::R15
+    # Fixed register holding the `Abi::Context*` (`r15`).
+    CONTEXT = Asm::X86_64::R15
+    # Fixed register holding the current `Abi::Instance*` (`r14`).
     INSTANCE = Asm::X86_64::R14
-    FRAME    = Asm::X86_64::R13
-    MEMORY   = Asm::X86_64::R12
+    # Fixed register holding the value frame pointer (`r13`).
+    FRAME = Asm::X86_64::R13
+    # Fixed register holding the base pointer of memory 0 (`r12`).
+    MEMORY = Asm::X86_64::R12
 
+    # Scratch and dividend/return register `rax`.
     private RAX = Asm::X86_64::RAX
+    # Shift-count and scratch register `rcx`.
     private RCX = Asm::X86_64::RCX
+    # High-dividend/remainder and scratch register `rdx`.
     private RDX = Asm::X86_64::RDX
+    # Native stack pointer `rsp`.
     private RSP = Asm::X86_64::RSP
+    # Native frame pointer `rbp`.
     private RBP = Asm::X86_64::RBP
+    # General-purpose register `rsi`.
     private RSI = Asm::X86_64::RSI
+    # General-purpose register `rdi`.
     private RDI = Asm::X86_64::RDI
-    private T0  = Asm::X86_64::R10
-    private T1  = Asm::X86_64::R11
-    private V0  = 14_u32
-    private V1  = 15_u32
-    # Those that some instructions need come first, for values that can use them.
-    INTS   = [RDX, RCX, Asm::X86_64::RBX, RSI, RDI, Asm::X86_64::R8, Asm::X86_64::R9]
+    # First intra-operation integer scratch register (`r10`).
+    private T0 = Asm::X86_64::R10
+    # Second intra-operation integer scratch register (`r11`).
+    private T1 = Asm::X86_64::R11
+    # First intra-operation XMM scratch register (`xmm14`).
+    private V0 = 14_u32
+    # Second intra-operation XMM scratch register (`xmm15`).
+    private V1 = 15_u32
+    # Allocatable integer registers; those needed by specific instructions come first.
+    INTS = [RDX, RCX, Asm::X86_64::RBX, RSI, RDI, Asm::X86_64::R8, Asm::X86_64::R9]
+    # Allocatable XMM registers (`xmm0`..`xmm9`).
     private FLOATS = (0_u32..9_u32).to_a
 
     @masm = Asm::X86_64.new
@@ -49,23 +69,30 @@ module Awsm::JIT
     # so that their high halves are zero whatever the processor guesses.
     @narrow = Set(Int32).new
 
+    # Underlying x86-64 macro-assembler.
     private getter masm
 
+    # Returns the allocatable integer registers (`INTS`).
     private def int_registers : Array(UInt32)
       INTS
     end
 
+    # Returns the allocatable XMM registers (`FLOATS`).
     private def float_registers : Array(UInt32)
       FLOATS
     end
 
+    # Returns `true` because x86-64 two-address instructions overwrite their first operand.
     private def tied? : Bool
       true
     end
 
-    private RCX_BIT     = 1_u32 << 1
+    # Bitmask marking `rcx` as reserved for an instruction.
+    private RCX_BIT = 1_u32 << 1
+    # Bitmask marking both `rcx` and `rdx` as reserved for an instruction.
     private RCX_RDX_BIT = 1_u32 << 1 | 1_u32 << 2
 
+    # Returns the bitmask of allocatable integer registers clobbered internally by *inst*.
     private def taken_registers(inst : IR::Inst) : UInt32
       case inst.op
       when .numeric?
@@ -95,11 +122,13 @@ module Awsm::JIT
       end
     end
 
+    # Relaxes `EarlyResult` for integer `IR::Op::Select`, which `select_int` handles directly.
     private def constraint(inst : IR::Inst) : Allocation::Constraint
       return Allocation::Constraint::None if inst.op.select? && @registers[inst.dst].reg_class.int?
       super
     end
 
+    # Returns integer scratch register *n* (`rax`, `rcx`, `rdx`, or `T1`).
     private def int_scratch(n : Int32) : UInt32
       case n
       when 0 then RAX
@@ -109,6 +138,7 @@ module Awsm::JIT
       end
     end
 
+    # Returns XMM scratch register *n* (`xmm10`..`xmm13`).
     private def float_scratch(n : Int32) : UInt32
       10_u32 + n
     end
@@ -129,17 +159,20 @@ module Awsm::JIT
       scratch
     end
 
+    # Clears tracked clean slots, bounds checks, narrow registers, and cached zero-flag state.
     private def forget : Nil
       super
       @narrow.clear
       @zero_flag = {-1, 0_u32, false}
     end
 
+    # Reloads live registers after a call and clears `@narrow`.
     private def restore_live : Nil
       super
       @narrow.clear
     end
 
+    # Defines virtual *register* and removes it from `@narrow`.
     private def define(register : Int32, n : Int32 = 0, & : UInt32 ->) : Nil
       super(register, n) { |dst| yield dst }
       @narrow.delete(register)
@@ -150,6 +183,7 @@ module Awsm::JIT
       @narrow << inst.dst if @locations[inst.dst] >= 0
     end
 
+    # Translates *inst* using x86-64 memory-operand fast paths where available.
     private def translate(inst : IR::Inst) : Nil
       case inst.op
       when .label?
@@ -247,6 +281,7 @@ module Awsm::JIT
       inst.imm <= UInt32::MAX && reserved?(inst.aux, inst.imm + storage.size)
     end
 
+    # Translates a binary integer `IR::Op::Numeric`, keeping the right operand in memory when possible.
     private def translate_binary(inst : IR::Inst) : Nil
       return super_numeric(inst) unless @registers[inst.dst].reg_class.int?
       op = (inst.code >= 0x7C ? inst.code - 0x7C : inst.code - 0x6A)
@@ -265,6 +300,7 @@ module Awsm::JIT
       define(inst.dst) { |dst| int_binary(inst.code >= 0x7C, op, dst, a, b, inst.imm) }
     end
 
+    # Translates a non-integer binary `IR::Op::Numeric` via the generic `#numeric` path.
     private def super_numeric(inst : IR::Inst) : Nil
       a, b = use(inst.a, 0), inst.b >= 0 ? use(inst.b, 1) : nil
       define(inst.dst) { |dst| numeric(inst.code, dst, a, b, inst.imm) }
@@ -281,28 +317,34 @@ module Awsm::JIT
 
     # :section: Moves
 
+    # Returns a `Mem` operand addressing *offset* within `CONTEXT`.
     private def context(offset : Int32) : Mem
       Mem.new(CONTEXT, offset)
     end
 
+    # Returns a `Mem` operand addressing value-frame *slot*, raising if it exceeds 32-bit displacement.
     private def slot(slot : Int32) : Mem
       offset = slot.to_i64 * 8
       raise CompilationError.new("Frame is too large") if offset > Int32::MAX
       Mem.new(FRAME, offset.to_i32)
     end
 
+    # Returns whether 64-bit *value* fits in a sign-extended 32-bit immediate.
     private def fits?(value : UInt64) : Bool
       Int32::MIN <= value.to_i64! <= Int32::MAX
     end
 
+    # Loads value-frame *slot* into *register*.
     private def load_slot(reg_class : IR::RegClass, register : UInt32, slot : Int32) : Nil
       load(Storage::B64, false, reg_class, register, slot(slot))
     end
 
+    # Stores *register* into value-frame *slot*.
     private def store_slot(reg_class : IR::RegClass, register : UInt32, slot : Int32) : Nil
       store(Storage::B64, reg_class, register, slot(slot))
     end
 
+    # Stores 64-bit immediate *value* into value-frame *slot*.
     private def store_slot_constant(slot : Int32, value : UInt64) : Nil
       if fits?(value)
         masm.store_imm(true, slot(slot), value.to_i32!)
@@ -312,15 +354,18 @@ module Awsm::JIT
       end
     end
 
+    # Copies *src* to *dst* within *reg_class*.
     private def move(reg_class : IR::RegClass, dst : UInt32, src : UInt32) : Nil
       return if dst == src
       reg_class.int? ? masm.mov(true, dst, src) : masm.movaps(dst, src)
     end
 
+    # Materializes 64-bit integer *value* into *dst*.
     private def load_constant(dst : UInt32, value : UInt64) : Nil
       masm.mov_imm(dst, value)
     end
 
+    # Materializes a scalar float or 128-bit vector constant (*low*, *high*) into *dst*.
     private def load_float_constant(reg_class : IR::RegClass, dst : UInt32, low : UInt64, high : UInt64) : Nil
       return p66(0xEF, dst, dst) if low == 0 && high == 0
       if reg_class.vector?
@@ -330,11 +375,13 @@ module Awsm::JIT
       end
     end
 
+    # Emits *value* as two 32-bit little-endian dwords in the constant pool.
     private def emit_number(value : UInt64) : Nil
       masm.dword(value)
       masm.dword(value >> 32)
     end
 
+    # Computes the high 64 bits of `a * value` into *dst* using `imul`/`mul`.
     private def multiply_high(dst : UInt32, a : UInt32, value : UInt64, signed : Bool) : Nil
       masm.mov(true, RAX, a)
       masm.mov_imm(T0, value)
@@ -342,14 +389,17 @@ module Awsm::JIT
       masm.mov(true, dst, RDX)
     end
 
+    # Loads the 64-bit word at *offset* from `INSTANCE` into *dst*.
     private def load_instance(dst : UInt32, offset : Int32) : Nil
       masm.load(true, dst, Mem.new(INSTANCE, offset))
     end
 
+    # Computes `INSTANCE + offset` into *dst* via `lea`.
     private def address_instance(dst : UInt32, offset : Int32) : Nil
       masm.lea(true, dst, Mem.new(INSTANCE, offset))
     end
 
+    # Loads the pending exception pointer from `CONTEXT` into *dst*.
     private def load_exception(dst : UInt32) : Nil
       masm.load(true, dst, context(offsetof(Abi::Context, @exception)))
     end
@@ -371,6 +421,7 @@ module Awsm::JIT
       end
     end
 
+    # Stores *src* to *mem* according to *storage* and *reg_class*.
     private def store(storage : Storage, reg_class : IR::RegClass, src : UInt32, mem : Mem) : Nil
       case reg_class
       in .vector? then masm.sse(Prefix::None, 0x11, src, mem) # movups
@@ -384,10 +435,12 @@ module Awsm::JIT
       end
     end
 
+    # Loads a field of *storage* width at `base + offset` into *dst*.
     private def load_field(storage : Storage, signed : Bool, reg_class : IR::RegClass, dst : UInt32, base : UInt32, offset : Int32) : Nil
       load(storage, signed, reg_class, dst, Mem.new(base, offset))
     end
 
+    # Stores *src* into a field of *storage* width at `base + offset`.
     private def store_field(storage : Storage, reg_class : IR::RegClass, src : UInt32, base : UInt32, offset : Int32) : Nil
       store(storage, reg_class, src, Mem.new(base, offset))
     end
@@ -416,6 +469,7 @@ module Awsm::JIT
       masm.cmov(failed, true, register, zero)
     end
 
+    # Copies *a* to *dst* and zeroes *dst* if *test* does not hold.
     private def keep_if(test : Test, dst : UInt32, a : UInt32) : Nil
       move(IR::RegClass::Int, dst, a)
       guard(dst, Cond.new(test.cond.to_u8).invert, T0)
@@ -429,6 +483,7 @@ module Awsm::JIT
 
     # :section: Control flow
 
+    # Emits the x86-64 function prologue, stack check, and baseline countdown.
     private def emit_entry : Nil
       @quantum = find_quantum
       masm.push(RBP)
@@ -465,10 +520,12 @@ module Awsm::JIT
       end
     end
 
+    # Returns the register (`T1`) used to pass an argument to runtime stubs.
     private def stub_argument : UInt32
       T1
     end
 
+    # Decrements the function's optimization countdown by `#share(size)` and jumps to *slow* if <= 0.
     private def count_down(size : Int32, slow : Asm::Label) : Nil
       countdown = @layout.function(@function.index) + offsetof(Abi::Function, @countdown)
       masm.alu_imm(Alu::Sub, false, Mem.new(INSTANCE, countdown), share(size))
@@ -484,30 +541,36 @@ module Awsm::JIT
       INTS.find { |register| used.bit(register) == 0 }
     end
 
+    # Stores `@quantum` back to `Abi::Context#quantum` if a register was assigned to it.
     private def store_quantum : Nil
       @quantum.try { |register| masm.store(true, context(offsetof(Abi::Context, @quantum)), register) }
     end
 
+    # Reloads `@quantum` from `Abi::Context#quantum` if a register was assigned to it.
     private def load_quantum : Nil
       @quantum.try { |register| masm.load(true, register, context(offsetof(Abi::Context, @quantum))) }
     end
 
+    # Returns the 1-based index of `@quantum` in `INTS` for `Stub::Fault`, or 0.
     private def saved_quantum : UInt32
       (@quantum.try { |register| INTS.index!(register) + 1 } || 0).to_u32
     end
 
+    # Flushes `@quantum` and tears down the native stack frame before returning or tail-calling.
     private def emit_leave : Nil
       store_quantum
       masm.mov(true, RSP, RBP) unless @function.handlers.empty?
       masm.pop(RBP)
     end
 
+    # Emits the function epilogue, `ret`, and `int3` speculation barrier when guarded.
     private def emit_return : Nil
       emit_leave
       masm.ret
       masm.int3 if GUARDED
     end
 
+    # Restores `FRAME`, `INSTANCE`, memory registers, and `@quantum` at an exception landing pad.
     private def emit_landing : Nil
       # The stack pointer was reset to the frame record.
       masm.lea(true, RSP, Mem.new(RBP, -16))
@@ -517,6 +580,7 @@ module Awsm::JIT
       load_quantum
     end
 
+    # Emits an unconditional jump to *label*.
     private def emit_jump(label : Asm::Label) : Nil
       masm.jmp(label)
     end
@@ -536,10 +600,12 @@ module Awsm::JIT
       end
     end
 
+    # Emits a conditional jump `jcc` to *label* on *cond*.
     private def jump_if(cond : Cond, label : Asm::Label) : Nil
       masm.jcc(cond, label)
     end
 
+    # Emits a RIP-relative 32-bit jump table for `IR::Op::BranchTable`.
     private def emit_jump_table(index : UInt32, targets : Array(Asm::Label)) : Nil
       return masm.jmp(targets[0]) if targets.size == 1
       table = masm.label
@@ -557,6 +623,7 @@ module Awsm::JIT
     @raise : Asm::Label?
     @raise_pending : Asm::Label?
 
+    # Emits a trap stub loading *code* and *position* and jumping to the shared raise tail.
     private def emit_trap(code : UInt32, position : UInt32) : Nil
       masm.mov_imm(T0, code.to_u64)
       masm.mov_imm(T1, position.to_u64)
@@ -567,6 +634,7 @@ module Awsm::JIT
       end
     end
 
+    # Emits the shared tail that flushes `@quantum` (when needed) and jumps to `Stub::Raise`.
     private def emit_traps_end : Nil
       return unless @raise || @raise_pending
       @raise.try do |label|
@@ -592,6 +660,7 @@ module Awsm::JIT
       call_table(stub.table_index)
     end
 
+    # Subtracts *cost* from `@quantum` (or `Abi::Context#quantum`) and jumps to *slow* if negative.
     private def charge(cost : UInt64, slow : Asm::Label) : Nil
       raise CompilationError.new("Function is too large to meter") if cost > Int32::MAX
       masm.alu_imm(Alu::Sub, true, @quantum || context(offsetof(Abi::Context, @quantum)), cost.to_i32)
@@ -600,14 +669,17 @@ module Awsm::JIT
 
     # :section: Calls
 
+    # Advances `FRAME` by *base* slots before a non-tail call.
     private def enter_frame(base : Int32) : Nil
       masm.alu_imm(Alu::Add, true, FRAME, slot(base).disp) if base > 0
     end
 
+    # Restores `FRAME` by subtracting *base* slots after a non-tail call.
     private def leave_frame(base : Int32) : Nil
       masm.alu_imm(Alu::Sub, true, FRAME, slot(base).disp) if base > 0
     end
 
+    # Emits a direct (or *tail*) call to function *index* with arguments at frame slot *base*.
     private def call(index : Int32, base : Int32, tail : Bool) : Nil
       own = index >= @layout.import_count
       code = Mem.new(INSTANCE, @layout.function(index) + offsetof(Abi::Function, @code)) if own
@@ -651,6 +723,7 @@ module Awsm::JIT
       leave_frame(base)
     end
 
+    # Emits a null-checked call (or tail call) through function reference *function*.
     private def call_ref(inst : IR::Inst, function : UInt32) : Nil
       masm.test(true, function, function)
       jump_if(Cond::E, trap_label(TrapCode::NullFunctionReference))
@@ -658,6 +731,7 @@ module Awsm::JIT
       call_function(inst.imm.to_i32, inst.flag)
     end
 
+    # Emits a table lookup, null check, type check, and call for `IR::Op::CallIndirect`.
     private def call_indirect(inst : IR::Inst, index : UInt32) : Nil
       table_address(inst.aux, index, TrapCode::UndefinedElement)
       masm.load(true, RDX, Mem.new(T1))
@@ -737,6 +811,7 @@ module Awsm::JIT
       masm.alu(Alu::Cmp, true, T1, Mem.new(type, sizeof(Abi::TypeInfo) + depth * 8))
     end
 
+    # Calls runtime *helper* with `CONTEXT`, `INSTANCE`, slot pointer *base*, and *imm*.
     private def call_helper(helper : Helper, base : Int32, imm : UInt64) : Nil
       masm.mov(true, RDI, CONTEXT)
       masm.mov(true, RSI, INSTANCE)
@@ -751,6 +826,7 @@ module Awsm::JIT
 
     # :section: Comparisons
 
+    # Emits an integer or floating-point comparison for opcode *code* and returns the `Test`.
     private def compare(code : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Test
       opcode = AST::Opcode.new(code.to_u16)
       if opcode.value >= AST::Opcode::F32Eq.value
@@ -759,6 +835,7 @@ module Awsm::JIT
       compare_ints(opcode, a, b, imm)
     end
 
+    # Emits an integer comparison for *opcode* on register/memory operands *a* and *b* (or *imm*).
     private def compare_ints(opcode : AST::Opcode, a : Asm::X86_64::Operand, b : Asm::X86_64::Operand?, imm : UInt64) : Test
       wide = opcode.value >= AST::Opcode::I64Eqz.value
       if opcode.i32_eqz? || opcode.i64_eqz?
@@ -794,6 +871,7 @@ module Awsm::JIT
       offset == masm.offset && written == register && (wide || !all)
     end
 
+    # x86-64 condition codes for integer comparisons in Wasm opcode order.
     private CONDITIONS = [Cond::E, Cond::NE, Cond::L, Cond::B, Cond::G, Cond::A, Cond::LE, Cond::BE, Cond::GE, Cond::AE]
 
     # *op* counts from `eq` in the order of the opcodes.
@@ -809,14 +887,17 @@ module Awsm::JIT
       end
     end
 
+    # Emits `ucomiss` or `ucomisd` comparing *a* and *b*.
     private def compare_floats(double : Bool, a : UInt32, b : UInt32) : Nil
       masm.sse(double ? Prefix::P66 : Prefix::None, 0x2E, a, b) # ucomis
     end
 
+    # Returns *test* with its condition code and unordered parity flag negated.
     private def invert(test : Test) : Test
       Test.new(Cond.new(test.cond.to_u8).invert.value.to_u32, -test.unordered)
     end
 
+    # Materializes boolean *test* (0 or 1) into *dst*, handling unordered float parity.
     private def set_if(test : Test, dst : UInt32) : Nil
       set_if(Cond.new(test.cond.to_u8), dst)
       return if test.unordered == 0
@@ -826,11 +907,13 @@ module Awsm::JIT
       masm.alu(test.unordered > 0 ? Alu::And : Alu::Or, false, dst, T0)
     end
 
+    # Materializes condition *cond* (0 or 1) into *dst* via `setcc` and `movzx`.
     private def set_if(cond : Cond, dst : UInt32) : Nil
       masm.setcc(cond, dst)
       masm.movzx(8, dst, dst)
     end
 
+    # Selects *a* when *test* holds or *b* otherwise into *dst* without branching.
     private def select_if(reg_class : IR::RegClass, test : Test, dst : UInt32, a : UInt32, b : UInt32) : Nil
       return select_int(test, dst, a, b) if reg_class.int?
       # There are no conditional moves for these. A branch would take a time that
@@ -874,6 +957,7 @@ module Awsm::JIT
 
     # :section: Integers
 
+    # Emits a non-comparison numeric instruction *code* into *dst*.
     private def numeric(code : UInt32, dst : UInt32, a : UInt32, b : UInt32?, imm : UInt64) : Nil
       return truncate(code - Numeric::SATURATING, dst, a, saturate: true) if code >= Numeric::SATURATING
       case code
@@ -887,6 +971,7 @@ module Awsm::JIT
       end
     end
 
+    # Emits `clz` (*op* == 0), `ctz` (*op* == 1), or `popcnt` (*op* == 2) on *a* into *dst*.
     private def count_bits(wide : Bool, op : UInt32, dst : UInt32, a : UInt32) : Nil
       width = wide ? 64_u64 : 32_u64
       case op
@@ -921,6 +1006,7 @@ module Awsm::JIT
       note_zero_flag(dst, wide) if sets_flags
     end
 
+    # Emits the x86-64 instructions for binary integer operation *op*.
     private def emit_int_binary(wide : Bool, op : UInt32, dst : UInt32, a : UInt32, b : Asm::X86_64::Operand?, imm : UInt64) : Nil
       return if b.nil? && int_constant(wide, op, dst, a, imm)
       constant = b.nil?
@@ -952,6 +1038,7 @@ module Awsm::JIT
       end
     end
 
+    # Shift and rotate operations in Wasm opcode order (`shl`, `shr_s`, `shr_u`, `rotl`, `rotr`).
     private SHIFTS = [Shift::Shl, Shift::Sar, Shift::Shr, Shift::Rol, Shift::Ror]
 
     # Puts one operand in *dst* and yields the other.
@@ -1045,6 +1132,7 @@ module Awsm::JIT
 
     # :section: Floating point numbers
 
+    # Returns the SSE prefix for scalar double-precision (`F2`) or single-precision (`F3`).
     private def scalar(double : Bool) : Prefix
       double ? Prefix::F2 : Prefix::F3
     end
@@ -1065,6 +1153,7 @@ module Awsm::JIT
       masm.sse_imm(Prefix::P66, 0x70 + size, field, dst, count)
     end
 
+    # Loads a mask with only the sign bit set in each `f32` or `f64` lane of *dst*.
     private def sign_mask(double : Bool, dst : UInt32) : Nil
       ones(dst)
       shift_lanes(Shift::Shl, double ? 3 : 2, dst, double ? 63 : 31)
@@ -1130,6 +1219,7 @@ module Awsm::JIT
       masm.movaps(dst, V0)
     end
 
+    # Emits scalar integer/float conversion, sign-extension, reinterpret, or trapping truncation.
     private def convert(opcode : AST::Opcode, dst : UInt32, a : UInt32) : Nil
       case opcode
       when .i32_wrap_i64?, .i64_extend_i32_u? then masm.mov(false, dst, a)
@@ -1165,12 +1255,14 @@ module Awsm::JIT
       end
     end
 
+    # Converts signed integer *a* to floating point in *dst* (`cvtsi2ss`/`cvtsi2sd`).
     private def from_int(wide : Bool, double : Bool, dst : UInt32, a : UInt32) : Nil
       # The conversion only writes part of the register.
       p66(0xEF, dst, dst)
       masm.sse(scalar(double), 0x2A, dst, a, wide)
     end
 
+    # Converts unsigned 64-bit integer *a* to floating point in *dst*.
     private def from_unsigned(double : Bool, dst : UInt32, a : UInt32) : Nil
       large, done = masm.label, masm.label
       masm.test(true, a, a)
@@ -1245,19 +1337,23 @@ module Awsm::JIT
       end
     end
 
+    # Returns the minimum saturating integer result for *unsigned* and *wide*.
     private def lowest(unsigned : Bool, wide : Bool) : UInt64
       return 0_u64 if unsigned
       wide ? 1_u64 << 63 : 1_u64 << 31
     end
 
+    # Returns the maximum saturating integer result for *unsigned* and *wide*.
     private def highest(unsigned : Bool, wide : Bool) : UInt64
       (wide ? UInt64::MAX : UInt32::MAX.to_u64) >> (unsigned ? 0 : 1)
     end
 
+    # Emits `cvttss2si` or `cvttsd2si` truncating *a* into integer register *dst*.
     private def to_int(wide : Bool, double : Bool, dst : UInt32, a : UInt32) : Nil
       masm.sse(scalar(double), 0x2C, dst, a, wide)
     end
 
+    # Loads floating-point bound *value* into scratch register `V0`.
     private def load_limit(double : Bool, value : Float64) : Nil
       masm.mov_imm(T0, double ? value.unsafe_as(UInt64) : value.to_f32.unsafe_as(UInt32).to_u64)
       p66(0x6E, V0, T0, wide: true)
@@ -1383,6 +1479,7 @@ module Awsm::JIT
       ]
     end
 
+    # Emits a linear memory load (scalar or vector) for *inst* into *dst*.
     private def load_memory(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
       return load_vector(inst, address, dst) if inst.code >= Vector::ACCESS
       storage, reg_class, signed = ACCESSES[inst.code - AST::Opcode::I32Load.value]
@@ -1395,6 +1492,7 @@ module Awsm::JIT
       end
     end
 
+    # Emits a linear memory store (scalar or vector) of *value* for *inst*.
     private def store_memory(inst : IR::Inst, address : UInt32, value : UInt32) : Nil
       if inst.code >= Vector::ACCESS
         return store(Storage::B128, IR::RegClass::Vector, value, memory_address(inst, address, 16))
@@ -1403,6 +1501,7 @@ module Awsm::JIT
       store(storage, reg_class, value, memory_address(inst, address, storage.size))
     end
 
+    # Emits a SIMD vector load (full, zero-extended, splat, or widening) into *dst*.
     private def load_vector(inst : IR::Inst, address : UInt32, dst : UInt32) : Nil
       opcode = AST::SimdOpcode.new(inst.code - Vector::ACCESS)
       float = IR::RegClass::Float
@@ -1427,6 +1526,7 @@ module Awsm::JIT
       end
     end
 
+    # Loads a single lane from memory into *vector* and writes the result to *dst*.
     private def load_lane(inst : IR::Inst, address : UInt32, vector : UInt32, dst : UInt32) : Nil
       size = (inst.code - AST::SimdOpcode::V128Load8Lane.value).to_i32
       mem = memory_address(inst, address, 1 << size)
@@ -1434,6 +1534,7 @@ module Awsm::JIT
       insert(size, dst, inst.imm2.to_i32, mem)
     end
 
+    # Stores a single lane of *vector* to linear memory.
     private def store_lane(inst : IR::Inst, address : UInt32, vector : UInt32) : Nil
       size = (inst.code - AST::SimdOpcode::V128Store8Lane.value).to_i32
       mem = memory_address(inst, address, 1 << size)
@@ -1441,6 +1542,7 @@ module Awsm::JIT
       masm.sse3a({0x14, 0x15, 0x16, 0x16}[size], vector, mem, inst.imm2, wide: size == 3)
     end
 
+    # Loads the current page count of *memory* into *dst*.
     private def memory_size(memory : Int32, dst : UInt32) : Nil
       if memory == 0 && !shared?(0)
         masm.load(true, dst, context(offsetof(Abi::Context, @memory_size)))
@@ -1463,15 +1565,18 @@ module Awsm::JIT
       guard(T1, Cond::AE, T0)
     end
 
+    # Loads the size of shared *table* into *dst* (x86-64 loads have acquire ordering).
     private def load_shared_table_size(dst : UInt32, table : UInt32) : Nil
       masm.load(true, dst, Mem.new(table, offsetof(Abi::Table, @size)))
     end
 
+    # Loads element *index* of table `inst.aux` into *dst*.
     private def table_get(inst : IR::Inst, index : UInt32, dst : UInt32) : Nil
       table_address(inst.aux, index, TrapCode::TableOutOfBounds)
       masm.load(true, dst, Mem.new(T1))
     end
 
+    # Stores *value* at *index* in table `inst.aux`.
     private def table_set(inst : IR::Inst, index : UInt32, value : UInt32) : Nil
       table_address(inst.aux, index, TrapCode::TableOutOfBounds)
       masm.store(true, Mem.new(T1), value)
@@ -1493,16 +1598,19 @@ module Awsm::JIT
       Mem.new(T0, sizeof(Abi::ArrayObject))
     end
 
+    # Loads element *index* of *array* into *dst*.
     private def array_get(inst : IR::Inst, array : UInt32, index : UInt32, dst : UInt32) : Nil
       storage = Storage.new(inst.code)
       load(storage, inst.flag, @registers[inst.dst].reg_class, dst, element_address(array, index, storage))
     end
 
+    # Stores *value* into element *index* of *array*.
     private def array_set(inst : IR::Inst, array : UInt32, index : UInt32, value : UInt32) : Nil
       storage = Storage.new(inst.code)
       store(storage, @registers[inst.c].reg_class, value, element_address(array, index, storage))
     end
 
+    # Tests whether *value* matches the reference type in *inst*, storing 0 or 1 in *dst*.
     private def type_test(inst : IR::Inst, value : UInt32, dst : UInt32) : Nil
       kind = IR::TestKind.new(inst.code)
       return masm.mov_imm(dst, 1_u64) if kind.all? && inst.flag

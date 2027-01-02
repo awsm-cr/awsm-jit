@@ -6,18 +6,22 @@ module Awsm::JIT
   struct BitSet
     @words : Slice(UInt64)
 
+    # Creates an empty bit set capable of holding integers in `0...size`.
     def initialize(size : Int32)
       @words = Slice(UInt64).new((size + 63) // 64, 0_u64)
     end
 
+    # Returns whether *n* is a member of this set.
     def includes?(n : Int32) : Bool
       @words[n >> 6].bit(n & 63) == 1
     end
 
+    # Adds *n* to this set.
     def add(n : Int32) : Nil
       @words[n >> 6] |= 1_u64 << (n & 63)
     end
 
+    # Removes *n* from this set.
     def delete(n : Int32) : Nil
       @words[n >> 6] &= ~(1_u64 << (n & 63))
     end
@@ -33,6 +37,7 @@ module Awsm::JIT
       false
     end
 
+    # Yields each word index and bit mask covering the inclusive range `first..last`.
     private def each_mask(first : Int32, last : Int32, & : Int32, UInt64 ->) : Nil
       (first >> 6).upto(last >> 6) do |i|
         mask = UInt64::MAX
@@ -42,6 +47,7 @@ module Awsm::JIT
       end
     end
 
+    # Yields each integer present in this set in ascending order.
     def each(& : Int32 ->) : Nil
       @words.each_with_index do |word, i|
         while word != 0
@@ -100,7 +106,9 @@ module Awsm::JIT
     private struct Demand
       # The earliest of its segments, or -1.
       property segment = -1
+      # Total length across all live segments of this value.
       property length = 0_i64
+      # Net benefit of keeping this value in a register (uses minus spill cost).
       property weight = 0_i64
 
       # What a register saves in relation to how long it is taken.
@@ -122,10 +130,10 @@ module Awsm::JIT
     # keep all values in slots.
     private MAX_BITS = 256_i64 * 1024 * 1024
 
-    # Steps for finding out what is live where, and more for each instruction. That
-    # takes quadratic time in the worst case, and then all values stay in slots.
-    private MAX_STEPS             = 1_000_000_i64
-    private STEPS_PER_INSTRUCTION =       500_i64
+    # Base step budget for dataflow liveness analysis before falling back to slots.
+    private MAX_STEPS = 1_000_000_i64
+    # Additional step budget granted per IR instruction.
+    private STEPS_PER_INSTRUCTION = 500_i64
     # Steps that take about as long as a unit of `Work`.
     private STEPS_PER_WORK = 128_i64
 
@@ -166,14 +174,18 @@ module Awsm::JIT
       slots_only(function)
     end
 
+    # A basic block in the control-flow graph of an `IR::Function`.
     private class Block
+      # Index of the first instruction in this block.
       getter first : Int32
+      # Index of the last instruction in this block.
       property last = 0
       # Blocks that may run next, including `handlers`.
       getter successors = [] of Int32
       # Exception handlers that any instruction of the block may go to.
       getter handlers = [] of Int32
 
+      # Creates a basic block beginning at instruction index *first*.
       def initialize(@first)
       end
     end
@@ -187,6 +199,7 @@ module Awsm::JIT
     # Steps that `Work` does not know about yet.
     @uncounted = 0_i64
 
+    # Initializes an allocation for *function* with all values initially in slots.
     protected def initialize(@function : IR::Function)
       @assigned = Array.new(@function.registers.size, -1)
       @demands = Array.new(@function.registers.size) { Demand.new }
@@ -199,6 +212,7 @@ module Awsm::JIT
       @steps = MAX_STEPS + STEPS_PER_INSTRUCTION * @function.insts.size
     end
 
+    # Consumes *count* analysis steps, raising `TooComplex` if the budget runs out.
     private def spend_steps(count : Int) : Nil
       raise TooComplex.new if (@steps -= count) < 0
       return unless work = @work
@@ -208,6 +222,7 @@ module Awsm::JIT
       @uncounted %= STEPS_PER_WORK
     end
 
+    # Runs liveness analysis, live-range construction, and greedy register assignment.
     protected def allocate(int_registers, float_registers, constraints : Array(Constraint), taken : Array({Int32, UInt32}), tied : Bool) : Nil
       # The passes below take a constant number of looks at every instruction.
       @work.try(&.spend(2_i64 * @function.insts.size))
@@ -226,6 +241,8 @@ module Awsm::JIT
       find_values_across(blocks, live_in, constraints)
     end
 
+    # Populates `#across` with the register-allocated values live across each clobbering
+    # or `IR::Op::Charge` instruction.
     private def find_values_across(blocks, live_in, constraints) : Nil
       insts = @function.insts
       live = [] of Int32
@@ -242,6 +259,7 @@ module Awsm::JIT
       end
     end
 
+    # Returns whether *inst* terminates a basic block.
     private def ends_block?(inst : IR::Inst) : Bool
       case inst.op
       when .jump?, .branch_compare?, .branch_table?, .return?, .trap?
@@ -251,6 +269,8 @@ module Awsm::JIT
       end
     end
 
+    # Partitions the function's instructions into basic blocks and wires successor
+    # and exception-handler edges.
     private def find_blocks : Array(Block)
       insts = @function.insts
       blocks = [] of Block
@@ -365,6 +385,7 @@ module Awsm::JIT
       live_in
     end
 
+    # Runs backward worklist dataflow propagation to compute `live_in` sets for *blocks*.
     private def propagate(blocks, live_in, defined) : Nil
       predecessors = Array.new(blocks.size) { [] of Int32 }
       throwers = Array.new(blocks.size) { [] of Int32 }
@@ -385,6 +406,7 @@ module Awsm::JIT
       end
     end
 
+    # Adds *block* to the *pending* worklist if it is not already queued.
     private def enqueue(block : Int32, pending : Array(Int32), queued : Array(Bool)) : Nil
       return if queued[block]
       queued[block] = true
@@ -450,12 +472,15 @@ module Awsm::JIT
       @function.local_count.times { |i| add_segment(i, 1, 1, calls) if @initial_locals.includes?(i) }
     end
 
+    # Adds *weight* to the demand score of virtual *register*.
     private def add_weight(register : Int32, weight : Int64) : Nil
       demand = @demands.unsafe_fetch(register)
       demand.weight += weight
       @demands.unsafe_put(register, demand)
     end
 
+    # Prepends or merges the live range `first..last` for *register*, deducting
+    # the spill cost of any clobbering *calls* it spans.
     private def add_segment(register : Int32, first : Int32, last : Int32, calls) : Nil
       demand = @demands.unsafe_fetch(register)
       demand.length += last - first + 1
@@ -510,6 +535,8 @@ module Awsm::JIT
       end
     end
 
+    # Greedily assigns machine registers from *int_registers* and *float_registers*
+    # in descending order of demand density, respecting *hints* and *taken* registers.
     private def assign(int_registers, float_registers, hints, taken) : Nil
       size = 2 * @function.insts.size + 4
       busy = {int_registers, float_registers}.map { |registers| registers.map { BitSet.new(size) } }
@@ -539,6 +566,8 @@ module Awsm::JIT
       end
     end
 
+    # Returns whether a machine register with occupancy *times* is free across all
+    # live segments of virtual *register*.
     private def free?(times : BitSet, register : Int32) : Bool
       each_segment(register) do |segment|
         spend_steps(1 + (segment.last - segment.first) // 64)
@@ -547,6 +576,7 @@ module Awsm::JIT
       true
     end
 
+    # Yields each live `Segment` recorded for virtual *register*.
     private def each_segment(register : Int32, & : Segment ->) : Nil
       at = @demands[register].segment
       while at >= 0

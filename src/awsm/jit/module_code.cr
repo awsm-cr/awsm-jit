@@ -29,9 +29,16 @@ module Awsm::JIT
 
   # Machine code of a module, compiled function by function when needed and
   # shared by all instances of the module.
+  #
+  # ```
+  # info = Awsm::JIT::ModuleInfo.new(ast_module, resolved_types)
+  # code = Awsm::JIT::ModuleCode.new(info, tier: Awsm::JIT::Tier::Automatic)
+  # entry = code.compile(info.import_count)
+  # ```
   class ModuleCode
     # Code in memory and what is known about it.
     private record Placed, start : UInt64, function : CompiledFunction do
+      # Exclusive end address of the placed function's machine code.
       def stop : UInt64
         start + function.code.size
       end
@@ -39,8 +46,10 @@ module Awsm::JIT
 
     # Memory for some of the code. It begins with the address of this object.
     private class Region
+      # Owning `ModuleCode` that placed functions in this region.
       getter code : ModuleCode
 
+      # Allocates a new executable region owned by *code* and writes its object header.
       def initialize(@code)
         @lock = Sync::RWLock.new
         # Sorted by address.
@@ -101,9 +110,11 @@ module Awsm::JIT
       optimize_after * RUN
     end
 
+    # Compilation metadata for the module.
     getter info : ModuleInfo
     # Whether every instruction is charged for.
     getter? metered : Bool
+    # Optimization tier controlling when functions are compiled and optimized.
     getter tier : Tier
 
     @optimized : Array(Atomic(UInt64))
@@ -111,6 +122,11 @@ module Awsm::JIT
     # How often functions were worth optimizing while they were not.
     @heat : Slice(Atomic(UInt32))
 
+    # Creates a code container for *info*, installing fault handlers and lazy
+    # entry stubs for all defined functions.
+    #
+    # When *metered* is true, generated code charges for every WebAssembly
+    # instruction. *tier* controls when functions are optimized.
     def initialize(@info : ModuleInfo, @metered : Bool = false, @tier : Tier = Tier::Automatic)
       @lock = Sync::RWLock.new
       @regions = [] of Region
@@ -124,6 +140,7 @@ module Awsm::JIT
       place_lazy_entries
     end
 
+    # Emits and places the lazy-compilation entry trampolines for all defined functions.
     private def place_lazy_entries : Nil
       first = @info.import_count
       return if first == @info.functions.size
@@ -206,6 +223,8 @@ module Awsm::JIT
       place(CodeGen.generate(Architecture.host, @info, function, optimize: true))
     end
 
+    # Generates machine code for *function*, places it in executable memory, and
+    # publishes its entry address in the optimized or baseline table.
     private def place(function : IR::Function, index : Int32, optimize : Bool) : Void*
       code = place(CodeGen.generate(Architecture.host, @info, function, optimize))
       publish(optimize ? @optimized : @baseline, index, code)
@@ -242,6 +261,7 @@ module Awsm::JIT
       address
     end
 
+    # Allocates a fresh `Region`, translating memory exhaustion into `CompilationError`.
     private def new_region : Region
       Region.new(self)
     rescue error : Asm::MemoryError
@@ -250,6 +270,7 @@ module Awsm::JIT
 
     # A return address in compiled code.
     struct Location
+      # Compiled function metadata containing the return address.
       getter function : CompiledFunction
       # Position of the instruction that made the call.
       getter position : UInt32
@@ -257,6 +278,7 @@ module Awsm::JIT
       getter module : AST::Module
       @start : UInt64
 
+      # Creates a `Location` for *function* placed at *start* with call-site *position*.
       protected def initialize(@function, @position, @start, @module)
       end
 

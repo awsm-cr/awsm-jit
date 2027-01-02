@@ -9,14 +9,17 @@ module Awsm::JIT
   # time of a division. See Granlund and Montgomery, "Division by Invariant Integers
   # using Multiplication".
   struct Division
-    # Width of the numbers.
+    # Width of the numbers in bits (32 or 64).
     getter bits : Int32
+    # Whether the division is signed.
     getter? signed : Bool
     # Absolute value of the divisor.
     getter divisor : UInt64
+    # Whether the original signed divisor was negative.
     getter? negative : Bool
-    # Multiplier, which may have one bit more than the numbers, and the shift.
+    # Multiplier, which may have one bit more than the numbers.
     getter multiplier = 0_u128
+    # Right-shift amount applied after multiplying by `#multiplier`.
     getter shift = 0
 
     # Division of *bits*-bit numbers by *constant*. Returns nil for divisors that can
@@ -28,6 +31,7 @@ module Awsm::JIT
       new(signed ? value.abs_unsigned : constant, bits, signed, value < 0)
     end
 
+    # Computes the magic `#multiplier` and `#shift` for a non-power-of-two *divisor*.
     private def initialize(@divisor, @bits, @signed, @negative)
       return if power?
       # The error must not reach one for the largest number.
@@ -104,6 +108,7 @@ module Awsm::JIT
       true
     end
 
+    # Emits the unsigned quotient of register *a* by *division* and returns the result register.
     private def unsigned_quotient(division : Division, a : Int32) : Int32
       bits = division.bits
       return compute(wide(bits, :shr_u), a, division.exponent.to_u64) if division.power?
@@ -144,6 +149,7 @@ module Awsm::JIT
       compute_with(wide(bits, :add), rounded, compute(wide(bits, :shr_u), a, (bits - 1).to_u64))
     end
 
+    # Width-independent integer operations used when lowering constant divisions.
     private enum Operation
       Add
       Sub
@@ -154,6 +160,7 @@ module Awsm::JIT
       ShrU
     end
 
+    # Returns the 32-bit or 64-bit `AST::Opcode` for *operation* according to *bits*.
     private def wide(bits : Int32, operation : Operation) : AST::Opcode
       narrow, wide = case operation
                      in .add?   then {AST::Opcode::I32Add, AST::Opcode::I64Add}
@@ -172,20 +179,24 @@ module Awsm::JIT
       new_register(IR::RegClass::Int, @top).tap { reserve(1) }
     end
 
+    # Emits a unary or immediate numeric *opcode* on *a* into a fresh intermediate register.
     private def compute(opcode : AST::Opcode, a : Int32, imm : UInt64? = nil) : Int32
       intermediate.tap do |dst|
         emit(IR::Op::Numeric, dst: dst, a: a, b: imm ? IR::IMM : IR::NONE, imm: imm || 0_u64, code: opcode.value.to_u32)
       end
     end
 
+    # Emits a binary numeric *opcode* on registers *a* and *b* into a fresh intermediate register.
     private def compute_with(opcode : AST::Opcode, a : Int32, b : Int32) : Int32
       intermediate.tap { |dst| emit(IR::Op::Numeric, dst: dst, a: a, b: b, code: opcode.value.to_u32) }
     end
 
+    # Materializes integer constant *value* into a fresh intermediate register.
     private def compute_constant(value : UInt64) : Int32
       intermediate.tap { |dst| emit(IR::Op::Const, dst: dst, imm: value) }
     end
 
+    # Emits a high-half 64-bit multiply of *a* by *multiplier* into a fresh intermediate register.
     private def multiply_high(a : Int32, multiplier : UInt64, signed : Bool) : Int32
       intermediate.tap { |dst| emit(IR::Op::MultiplyHigh, dst: dst, a: a, imm: multiplier, flag: signed) }
     end

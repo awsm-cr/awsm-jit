@@ -23,17 +23,26 @@ module Awsm::JIT
     # What the context of a signal has where, in words from the start of the
     # registers.
     {% if flag?(:aarch64) %}
-      private PC      = 32
+      # Word offset of the program counter in the signal register context.
+      private PC = 32
+      # Word offset of the scratch register (`x17`) used to pass the faulting PC.
       private SCRATCH = 17
-      private MEMORY  = 22
+      # Word offset of the linear memory base register (`x22`).
+      private MEMORY = 22
     {% elsif flag?(:darwin) %}
-      private PC      = 16
+      # Word offset of the instruction pointer (`rip`) in the signal register context.
+      private PC = 16
+      # Word offset of the scratch register (`r11`) used to pass the faulting PC.
       private SCRATCH = 11
-      private MEMORY  = 12
+      # Word offset of the linear memory base register (`r12`).
+      private MEMORY = 12
     {% else %}
-      private PC      = 16
-      private SCRATCH =  3
-      private MEMORY  =  4
+      # Word offset of the instruction pointer (`rip`) in the signal register context.
+      private PC = 16
+      # Word offset of the scratch register (`r11`) used to pass the faulting PC.
+      private SCRATCH = 3
+      # Word offset of the linear memory base register (`r12`).
+      private MEMORY = 4
     {% end %}
 
     # The garbage collector looks for references from the stack pointer of a stopped
@@ -58,6 +67,7 @@ module Awsm::JIT
       {% end %}
     end
 
+    # Installs the `SIGSEGV` and `SIGBUS` signal handlers and saves the previous ones.
     private def self.install_once(stub : Void*) : Nil
       {% if flag?(:darwin) || flag?(:linux) %}
         @@stub = stub.address
@@ -73,6 +83,8 @@ module Awsm::JIT
       {% end %}
     end
 
+    # Signal handler for `SIGSEGV` and `SIGBUS`. Redirects in-range faults from
+    # generated code to `Stub::Fault`, and forwards all other signals via `.pass_on`.
     protected def self.handle(signal : Int32, info : LibC::SiginfoT*, context : Void*) : Nil
       registers = registers(context)
       pc = registers[PC]
@@ -89,6 +101,7 @@ module Awsm::JIT
       Asm::ExecutableRegion.include?(pc) && Pointer(UInt64).new(pc & ~(Asm::ExecutableRegion::SIZE - 1)).value != 0
     end
 
+    # Returns a pointer to the saved general-purpose register array in *context*.
     private def self.registers(context : Void*) : UInt64*
       {% if flag?(:darwin) %}
         # After what describes the exception.
@@ -100,6 +113,7 @@ module Awsm::JIT
       {% end %}
     end
 
+    # Forwards *signal* to the handler that was installed before `.install`.
     private def self.pass_on(signal : Int32, info : LibC::SiginfoT*, context : Void*) : Nil
       previous = @@previous + (signal == LibC::SIGSEGV ? 0 : 1)
       handler = previous.value.sa_sigaction.pointer

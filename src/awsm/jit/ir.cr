@@ -8,6 +8,7 @@ module Awsm::JIT
       Float
       Vector
 
+      # Returns the `RegClass` for WebAssembly value *type*.
       def self.of(type : Types::ValueType) : RegClass
         if type.v128?
           Vector
@@ -33,6 +34,7 @@ module Awsm::JIT
     # Operand number meaning that the operand is `Inst#imm`.
     IMM = -2
 
+    # Operation kind of an `Inst`.
     enum Op : UInt8
       # Places label `aux`.
       Label
@@ -207,6 +209,7 @@ module Awsm::JIT
         yield aux if (op.select? || op.guard?) && aux >= 0
       end
 
+      # Returns whether this instruction reads virtual *register*.
       def reads?(register : Int32) : Bool
         each_use { |used| return true if used == register }
         false
@@ -235,20 +238,29 @@ module Awsm::JIT
 
     # A lowered function.
     class Function
+      # Function index in the module's function index space, or `UInt32::MAX`
+      # for standalone constant expressions.
       getter index : UInt32
+      # Lowered IR instructions in emission order.
       getter insts = [] of Inst
+      # Virtual registers allocated for this function, parameters and locals first.
       getter registers = [] of Register
+      # Jump target label lists for `Op::BranchTable` instructions.
       getter tables = [] of Array(Int32)
-      # Innermost handlers come first.
+      # Exception handlers, innermost first.
       getter handlers = [] of Handler
+      # Total number of labels allocated in this function.
       property label_count = 0
-      # Registers of parameters and locals, which come first.
+      # Number of registers belonging to parameters and locals, which come first.
       property local_count = 0
+      # Number of parameter registers at the start of `#registers`.
       property param_count = 0
-      # Frame size in slots.
+      # Value frame size in 8-byte slots.
       property frame_size = 0
+      # Whether the function contains at least one loop.
       property? has_loop = false
 
+      # Creates an empty IR function for the function at *index*.
       def initialize(@index : UInt32)
       end
     end
